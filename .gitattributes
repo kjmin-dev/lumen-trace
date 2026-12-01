@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.trace binary
+*.png binary
+*.webp binary

@@ -1,0 +1,66 @@
+# Lumen Trace
+
+[한국어](README.ko.md)
+
+Local-first flight recorder and deterministic fork-replayer for AI agents and Model Context Protocol (MCP) servers.
+
+Lumen Trace sits transparently across LLM streaming endpoints (OpenAI, Anthropic, Gemini, OpenRouter SSE) and MCP JSON-RPC 2.0 transports (`stdio` and Streamable HTTP). Every token delta, tool call, resource read, latency boundary, and cost figure is recorded into a single portable SQLite archive (`.trace`) with content-addressed, compressed payload blobs. When a 30-step agent run fails at step 23, `@lumen-trace/core` and the `lumen-trace` CLI replay steps `0..22` deterministically from the cassette in milliseconds at zero token cost and fork live execution from step 23.
+
+- [Architecture and storage design](docs/design.md) — design verdicts, `.trace` SQLite WAL schema, canonical cassette hashing, SSE/MCP wiretap boundaries, and ecosystem adapters.
+- [Roadmap and acceptance targets](ROADMAP.md) — milestone delivery plan and measurable verification gates.
+- [Repository rules](AGENTS.md) — crate/package ownership, toolchain pins, and verification commands.
+
+## Workspace layout
+
+| Path                        | Stack                                              | Purpose                                                                                                                     |
+| --------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `crates/lumen-trace-format` | Rust 1.100, SQLite WAL, SHA-256, Deflate           | Portable `.trace` archive format, content-addressed blob store, canonical JSON cassette keys, and fork lineage              |
+| `crates/lumen-trace-proxy`  | Rust 1.100                                         | Chunk-boundary-safe SSE token timing parser and MCP JSON-RPC 2.0 request/response correlator                                |
+| `crates/lumen-trace-cli`    | Rust 1.100, Clap                                   | `lumen-trace` binary (`demo`, `inspect`, `verify`, `fork`)                                                                  |
+| `packages/core`             | TypeScript 7.1 (`tsrs`)                            | `@lumen-trace/core` deterministic `ForkSession` cassette replayer and `@lumen-ticks/core` / `@lumen-timeline/core` adapters |
+| `apps/console`              | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Flight Deck web inspector for step waterfalls, cassette fork scrubbing, and payload inspection                              |
+
+## Quickstart
+
+Install [mise](https://mise.jdx.dev) to pull the pinned Rust, Node, pnpm, and `actionlint` toolchains:
+
+```sh
+mise trust
+mise install
+mise run check
+```
+
+Generate, inspect, fork, and verify a portable `.trace` flight recording from the CLI:
+
+```sh
+cargo run -p lumen-trace -- demo session.trace
+cargo run -p lumen-trace -- inspect session.trace
+cargo run -p lumen-trace -- verify session.trace
+```
+
+Launch the Flight Deck web inspector locally:
+
+```sh
+pnpm dev:console
+```
+
+## Deterministic fork replay in TypeScript
+
+```ts
+import { ForkSession } from '@lumen-trace/core';
+
+const session = new ForkSession({
+  parentRun: recordedRun,
+  newRunId: 'run_fork_prompt_v2',
+  forkStepIndex: 22,
+  liveExecutor: async (_stepIndex, req) => callLiveProvider(req),
+});
+
+// Steps 0..21 return recorded responses in O(1) and assert canonical request equivalence;
+// Step 22+ invokes `liveExecutor` and records the new branch.
+const step0 = await session.executeStep(request0);
+```
+
+## License
+
+[MIT](LICENSE)

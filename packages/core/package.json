@@ -1,0 +1,27 @@
+{
+  "name": "@lumen-trace/core",
+  "version": "0.1.0",
+  "description": "Deterministic cassette replayer, fork session runner, and chart/timeline adapters for Lumen Trace.",
+  "license": "MIT",
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsrs -p tsconfig.build.json",
+    "typecheck": "tsrs --noEmit"
+  },
+  "devDependencies": {
+    "tsrs": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}
