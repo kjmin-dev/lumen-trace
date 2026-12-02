@@ -8,6 +8,8 @@
 /mise.local.toml
 *.tsbuildinfo
 *.trace
+# Committed test archive (see crates/lumen-trace-cli/tests/cli.rs).
+!/fixtures/sample.trace
 *.trace-wal
 *.trace-shm
 .DS_Store

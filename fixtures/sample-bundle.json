@@ -1,0 +1,293 @@
+{
+  "format": "lumen-trace.bundle",
+  "version": 1,
+  "runs": [
+    {
+      "runId": "run_01jdx9root",
+      "agentName": "incident-triage-agent",
+      "createdAtMs": 1764590000000,
+      "parentRunId": null,
+      "forkStepIndex": null,
+      "steps": [
+        {
+          "stepIndex": 0,
+          "kind": "llm_completion",
+          "name": "classify_alert",
+          "modelOrServer": "claude-sonnet-4-6",
+          "cassetteKey": "9900e395cac67ad6b3d1a2eac82ec6efc2be35fe3a14297bd8235d0cd5427e6d",
+          "startedAtMs": 1764590000010,
+          "durationMs": 480,
+          "ttftMs": 112,
+          "inputTokens": 1450,
+          "outputTokens": 210,
+          "costMicrodollars": 7500,
+          "replayedFromCassette": false,
+          "request": {
+            "messages": [
+              {
+                "content": "Investigate checkout p99 spike",
+                "role": "user"
+              }
+            ]
+          },
+          "response": {
+            "tool_call": "query_recent_deploys"
+          }
+        },
+        {
+          "stepIndex": 1,
+          "kind": "mcp_tool_call",
+          "name": "tools/call:query_recent_deploys",
+          "modelOrServer": "mcp://deploy-ledger",
+          "cassetteKey": "4256d9f47e154cf40b19d751ae82c3a70a419a1c8e1cd6ec77a29866b4041643",
+          "startedAtMs": 1764590000500,
+          "durationMs": 42,
+          "ttftMs": null,
+          "inputTokens": 0,
+          "outputTokens": 0,
+          "costMicrodollars": 0,
+          "replayedFromCassette": false,
+          "request": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {
+              "service": "checkout"
+            }
+          },
+          "response": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "result": {
+              "changed": ["retry_policy.rs"],
+              "sha": "8f29c1a"
+            }
+          }
+        },
+        {
+          "stepIndex": 2,
+          "kind": "llm_completion",
+          "name": "synthesize_remediation",
+          "modelOrServer": "claude-sonnet-4-6",
+          "cassetteKey": "72bc1e176dd11a26df4b37c195125bd2325fef53e2760c83d546e3335a6e0181",
+          "startedAtMs": 1764590000560,
+          "durationMs": 690,
+          "ttftMs": 134,
+          "inputTokens": 2180,
+          "outputTokens": 340,
+          "costMicrodollars": 11640,
+          "replayedFromCassette": false,
+          "request": {
+            "messages": [
+              {
+                "content": "sha 8f29c1a",
+                "role": "tool"
+              }
+            ]
+          },
+          "response": {
+            "confidence": 0.94,
+            "decision": "propose_rollback"
+          }
+        }
+      ]
+    },
+    {
+      "runId": "run_01jdx9fork",
+      "agentName": "incident-triage-agent",
+      "createdAtMs": 1764590020000,
+      "parentRunId": "run_01jdx9root",
+      "forkStepIndex": 2,
+      "steps": [
+        {
+          "stepIndex": 0,
+          "kind": "llm_completion",
+          "name": "classify_alert",
+          "modelOrServer": "claude-sonnet-4-6",
+          "cassetteKey": "9900e395cac67ad6b3d1a2eac82ec6efc2be35fe3a14297bd8235d0cd5427e6d",
+          "startedAtMs": 1764590020000,
+          "durationMs": 0,
+          "ttftMs": 0,
+          "inputTokens": 1450,
+          "outputTokens": 210,
+          "costMicrodollars": 0,
+          "replayedFromCassette": true,
+          "request": {
+            "messages": [
+              {
+                "content": "Investigate checkout p99 spike",
+                "role": "user"
+              }
+            ]
+          },
+          "response": {
+            "tool_call": "query_recent_deploys"
+          }
+        },
+        {
+          "stepIndex": 1,
+          "kind": "mcp_tool_call",
+          "name": "tools/call:query_recent_deploys",
+          "modelOrServer": "mcp://deploy-ledger",
+          "cassetteKey": "4256d9f47e154cf40b19d751ae82c3a70a419a1c8e1cd6ec77a29866b4041643",
+          "startedAtMs": 1764590020000,
+          "durationMs": 0,
+          "ttftMs": 0,
+          "inputTokens": 0,
+          "outputTokens": 0,
+          "costMicrodollars": 0,
+          "replayedFromCassette": true,
+          "request": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {
+              "service": "checkout"
+            }
+          },
+          "response": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "result": {
+              "changed": ["retry_policy.rs"],
+              "sha": "8f29c1a"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "runId": "run_live",
+      "agentName": "coding-agent",
+      "createdAtMs": 1764600000000,
+      "parentRunId": null,
+      "forkStepIndex": null,
+      "steps": [
+        {
+          "stepIndex": 0,
+          "kind": "mcp_request",
+          "name": "initialize",
+          "modelOrServer": "mcp://fixture-fs",
+          "cassetteKey": "822e72518b0c57bc357bdbe1bce232cdbc25dc0973efa362e96fa5b933b3a9b3",
+          "startedAtMs": 1764600000010,
+          "durationMs": 40,
+          "ttftMs": null,
+          "inputTokens": 0,
+          "outputTokens": 0,
+          "costMicrodollars": 0,
+          "replayedFromCassette": false,
+          "request": {
+            "method": "initialize",
+            "params": {
+              "capabilities": {},
+              "protocolVersion": "2025-06-18"
+            }
+          },
+          "response": {
+            "result": {
+              "serverInfo": {
+                "name": "fixture-fs",
+                "version": "1.0.0"
+              }
+            }
+          }
+        },
+        {
+          "stepIndex": 1,
+          "kind": "llm_completion",
+          "name": "POST /v1/chat/completions",
+          "modelOrServer": "gpt-5.4",
+          "cassetteKey": "ed61b3a1ab6fa914c5c0b8879f54846248f096b28f53faa63a3a47ad474fdfe7",
+          "startedAtMs": 1764600000100,
+          "durationMs": 380,
+          "ttftMs": 120,
+          "inputTokens": 7012,
+          "outputTokens": 3,
+          "costMicrodollars": 0,
+          "replayedFromCassette": false,
+          "request": {
+            "messages": [
+              {
+                "content": "000: The proxy forwards each read before the tap parses it.\n001: The proxy forwards each read before the tap parses it.\n002: The proxy forwards each read before the tap parses it.\n003: The proxy forwards each read before the tap parses it.\n004: The proxy forwards each read before the tap parses it.\n005: The proxy forwards each read before the tap parses it.\n006: The proxy forwards each read before the tap parses it.\n007: The proxy forwards each read before the tap parses it.\n008: The proxy forwards each read before the tap parses it.\n009: The proxy forwards each read before the tap parses it.\n010: The proxy forwards each read before the tap parses it.\n011: The proxy forwards each read before the tap parses it.\n012: The proxy forwards each read before the tap parses it.\n013: The proxy forwards each read before the tap parses it.\n014: The proxy forwards each read before the tap parses it.\n015: The proxy forwards each read before the tap parses it.\n016: The proxy forwards each read before the tap parses it.\n017: The proxy forwards each read before the tap parses it.\n018: The proxy forwards each read before the tap parses it.\n019: The proxy forwards each read before the tap parses it.\n020: The proxy forwards each read before the tap parses it.\n021: The proxy forwards each read before the tap parses it.\n022: The proxy forwards each read before the tap parses it.\n023: The proxy forwards each read before the tap parses it.\n024: The proxy forwards each read before the tap parses it.\n025: The proxy forwards each read before the tap parses it.\n026: The proxy forwards each read before the tap parses it.\n027: The proxy forwards each read before the tap parses it.\n028: The proxy forwards each read before the tap parses it.\n029: The proxy forwards each read before the tap parses it.\n030: The proxy forwards each read before the tap parses it.\n031: The proxy forwards each read before the tap parses it.\n032: The proxy forwards each read before the tap parses it.\n033: The proxy forwards each read before the tap parses it.\n034: The proxy forwards each read before the tap parses it.\n035: The proxy forwards each read before the tap parses it.\n036: The proxy forwards each read before the tap parses it.\n037: The proxy forwards each read before the tap parses it.\n038: The proxy forwards each read before the tap parses it.\n039: The proxy forwards each read before the tap parses it.\n040: The proxy forwards each read before the tap parses it.\n041: The proxy forwards each read before the tap parses it.\n042: The proxy forwards each read before the tap parses it.\n043: The proxy forwards each read before the tap parses it.\n044: The proxy forwards each read before the tap parses it.\n045: The proxy forwards each read before the tap parses it.\n046: The proxy forwards each read before the tap parses it.\n047: The proxy forwards each read before the tap parses it.\n048: The proxy forwards each read before the tap parses it.\n049: The proxy forwards each read before the tap parses it.\n050: The proxy forwards each read before the tap parses it.\n051: The proxy forwards each read before the tap parses it.\n052: The proxy forwards each read before the tap parses it.\n053: The proxy forwards each read before the tap parses it.\n054: The proxy forwards each read before the tap parses it.\n055: The proxy forwards each read before the tap parses it.\n056: The proxy forwards each read before the tap parses it.\n057: The proxy forwards each read before the tap parses it.\n058: The proxy forwards each read before the tap parses it.\n059: The proxy forwards each read before the tap parses it.\n060: The proxy forwards each read before the tap parses it.\n061: The proxy forwards each read before the tap parses it.\n062: The proxy forwards each read before the tap parses it.\n063: The proxy forwards each read before the tap parses it.\n064: The proxy forwards each read before the tap parses it.\n065: The proxy forwards each read before the tap parses it.\n066: The proxy forwards each read before the tap parses it.\n067: The proxy forwards each read before the tap parses it.\n068: The proxy forwards each read before the tap parses it.\n069: The proxy forwards each read before the tap parses it.\n070: The proxy forwards each read before the tap parses it.\n071: The proxy forwards each read before the tap parses it.\n072: The proxy forwards each read before the tap parses it.\n073: The proxy forwards each read before the tap parses it.\n074: The proxy forwards each read before the tap parses it.\n075: The proxy forwards each read before the tap parses it.\n076: The proxy forwards each read before the tap parses it.\n077: The proxy forwards each read before the tap parses it.\n078: The proxy forwards each read before the tap parses it.\n079: The proxy forwards each read before the tap parses it.\n080: The proxy forwards each read before the tap parses it.\n081: The proxy forwards each read before the tap parses it.\n082: The proxy forwards each read before the tap parses it.\n083: The proxy forwards each read before the tap parses it.\n084: The proxy forwards each read before the tap parses it.\n085: The proxy forwards each read before the tap parses it.\n086: The proxy forwards each read before the tap parses it.\n087: The proxy forwards each read before the tap parses it.\n088: The proxy forwards each read before the tap parses it.\n089: The proxy forwards each read before the tap parses it.\n090: The proxy forwards each read before the tap parses it.\n091: The proxy forwards each read before the tap parses it.\n092: The proxy forwards each read before the tap parses it.\n093: The proxy forwards each read before the tap parses it.\n094: The proxy forwards each read before the tap parses it.\n095: The proxy forwards each read before the tap parses it.\n096: The proxy forwards each read before the tap parses it.\n097: The proxy forwards each read before the tap parses it.\n098: The proxy forwards each read before the tap parses it.\n099: The proxy forwards each read before the tap parses it.\n100: The proxy forwards each read before the tap parses it.\n101: The proxy forwards each read before the tap parses it.\n102: The proxy forwards each read before the tap parses it.\n103: The proxy forwards each read before the tap parses it.\n104: The proxy forwards each read before the tap parses it.\n105: The proxy forwards each read before the tap parses it.\n106: The proxy forwards each read before the tap parses it.\n107: The proxy forwards each read before the tap parses it.\n108: The proxy forwards each read before the tap parses it.\n109: The proxy forwards each read before the tap parses it.\n110: The proxy forwards each read before the tap parses it.\n111: The proxy forwards each read before the tap parses it.\n112: The proxy forwards each read before the tap parses it.\n113: The proxy forwards each read before the tap parses it.\n114: The proxy forwards each read before the tap parses it.\n115: The proxy forwards each read before the tap parses it.\n116: The proxy forwards each read before the tap parses it.\n117: The proxy forwards each read before the tap parses it.\n118: The proxy forwards each read before the tap parses it.\n119: The proxy forwards each read before the tap parses it.\n120: The proxy forwards each read before the tap parses it.\n121: The proxy forwards each read before the tap parses it.\n122: The proxy forwards each read before the tap parses it.\n123: The proxy forwards each read before the tap parses it.\n124: The proxy forwards each read before the tap parses it.\n125: The proxy forwards each read before the tap parses it.\n126: The proxy forwards each read before the tap parses it.\n127: The proxy forwards each read before the tap parses it.\n128: The proxy forwards each read before the tap parses it.\n129: The proxy forwards each read before the tap parses it.\n130: The proxy forwards each read before the tap parses it.\n131: The proxy forwards each read before the tap parses it.\n132: The proxy forwards each read before the tap parses it.\n133: The proxy forwards each read before the tap parses it.\n134: The proxy forwards each read before the tap parses it.\n135: The proxy forwards each read before the tap parses it.\n136: The proxy forwards each read before the tap parses it.\n137: The proxy forwards each read before the tap parses it.\n138: The proxy forwards each read before the tap parses it.\n139: The proxy forwards each read before the tap parses it.\n140: The proxy forwards each read before the tap parses it.\n141: The proxy forwards each read before the tap parses it.\n142: The proxy forwards each read before the tap parses it.\n143: The proxy forwards each read before the tap parses it.\n144: The proxy forwards each read before the tap parses it.\n145: The proxy forwards each read before the tap parses it.\n146: The proxy forwards each read before the tap parses it.\n147: The proxy forwards each read before the tap parses it.\n148: The proxy forwards each read before the tap parses it.\n149: The proxy forwards each read before the tap parses it.\n150: The proxy forwards each read before the tap parses it.\n151: The proxy forwards each read before the tap parses it.\n152: The proxy forwards each read before the tap parses it.\n153: The proxy forwards each read before the tap parses it.\n154: The proxy forwards each read before the tap parses it.\n155: The proxy forwards each read before the tap parses it.\n156: The proxy forwards each read before the tap parses it.\n157: The proxy forwards each read before the tap parses it.\n158: The proxy forwards each read before the tap parses it.\n159: The proxy forwards each read before the tap parses it.\n160: The proxy forwards each read before the tap parses it.\n161: The proxy forwards each read before the tap parses it.\n162: The proxy forwards each read before the tap parses it.\n163: The proxy forwards each read before the tap parses it.\n164: The proxy forwards each read before the tap parses it.\n165: The proxy forwards each read before the tap parses it.\n166: The proxy forwards each read before the tap parses it.\n167: The proxy forwards each read before the tap parses it.\n168: The proxy forwards each read before the tap parses it.\n169: The proxy forwards each read before the tap parses it.\n170: The proxy forwards each read before the tap parses it.\n171: The proxy forwards each read before the tap parses it.\n172: The proxy forwards each read before the tap parses it.\n173: The proxy forwards each read before the tap parses it.\n174: The proxy forwards each read before the tap parses it.\n175: The proxy forwards each read before the tap parses it.\n176: The proxy forwards each read before the tap parses it.\n177: The proxy forwards each read before the tap parses it.\n178: The proxy forwards each read before the tap parses it.\n179: The proxy forwards each read before the tap parses it.\n180: The proxy forwards each read before the tap parses it.\n181: The proxy forwards each read before the tap parses it.\n182: The proxy forwards each read before the tap parses it.\n183: The proxy forwards each read before the tap parses it.\n184: The proxy forwards each read before the tap parses it.\n185: The proxy forwards each read before the tap parses it.\n186: The proxy forwards each read before the tap parses it.\n187: The proxy forwards each read before the tap parses it.\n188: The proxy forwards each read before the tap parses it.\n189: The proxy forwards each read before the tap parses it.\n190: The proxy forwards each read before the tap parses it.\n191: The proxy forwards each read before the tap parses it.\n192: The proxy forwards each read before the tap parses it.\n193: The proxy forwards each read before the tap parses it.\n194: The proxy forwards each read before the tap parses it.\n195: The proxy forwards each read before the tap parses it.\n196: The proxy forwards each read before the tap parses it.\n197: The proxy forwards each read before the tap parses it.\n198: The proxy forwards each read before the tap parses it.\n199: The proxy forwards each read before the tap parses it.\n200: The proxy forwards each read before the tap parses it.\n201: The proxy forwards each read before the tap parses it.\n202: The proxy forwards each read before the tap parses it.\n203: The proxy forwards each read before the tap parses it.\n204: The proxy forwards each read before the tap parses it.\n205: The proxy forwards each read before the tap parses it.\n206: The proxy forwards each read before the tap parses it.\n207: The proxy forwards each read before the tap parses it.\n208: The proxy forwards each read before the tap parses it.\n209: The proxy forwards each read before the tap parses it.\n210: The proxy forwards each read before the tap parses it.\n211: The proxy forwards each read before the tap parses it.\n212: The proxy forwards each read before the tap parses it.\n213: The proxy forwards each read before the tap parses it.\n214: The proxy forwards each read before the tap parses it.\n215: The proxy forwards each read before the tap parses it.\n216: The proxy forwards each read before the tap parses it.\n217: The proxy forwards each read before the tap parses it.\n218: The proxy forwards each read before the tap parses it.\n219: The proxy forwards each read before the tap parses it.\n220: The proxy forwards each read before the tap parses it.\n221: The proxy forwards each read before the tap parses it.\n222: The proxy forwards each read before the tap parses it.\n223: The proxy forwards each read before the tap parses it.\n224: The proxy forwards each read before the tap parses it.\n225: The proxy forwards each read before the tap parses it.\n226: The proxy forwards each read before the tap parses it.\n227: The proxy forwards each read before the tap parses it.\n228: The proxy forwards each read before the tap parses it.\n229: The proxy forwards each read before the tap parses it.\n230: The proxy forwards each read before the tap parses it.\n231: The proxy forwards each read before the tap parses it.\n232: The proxy forwards each read before the tap parses it.\n233: The proxy forwards each read before the tap parses it.\n234: The proxy forwards each read before the tap parses it.\n235: The proxy forwards each read before the tap parses it.\n236: The proxy forwards each read before the tap parses it.\n237: The proxy forwards each read before the tap parses it.\n238: The proxy forwards each read before the tap parses it.\n239: The proxy forwards each read before the tap parses it.\n240: The proxy forwards each read before the tap parses it.\n241: The proxy forwards each read before the tap parses it.\n242: The proxy forwards each read before the tap parses it.\n243: The proxy forwards each read before the tap parses it.\n244: The proxy forwards each read before the tap parses it.\n245: The proxy forwards each read before the tap parses it.\n246: The proxy forwards each read before the tap parses it.\n247: The proxy forwards each read before the tap parses it.\n248: The proxy forwards each read before the tap parses it.\n249: The proxy forwards each read before the tap parses it.\n250: The proxy forwards each read before the tap parses it.\n251: The proxy forwards each read before the tap parses it.\n252: The proxy forwards each read before the tap parses it.\n253: The proxy forwards each read before the tap parses it.\n254: The proxy forwards each read before the tap parses it.\n255: The proxy forwards each read before the tap parses it.\n256: The proxy forwards each read before the tap parses it.\n257: The proxy forwards each read before the tap parses it.\n258: The proxy forwards each read before the tap parses it.\n259: The proxy forwards each read before the tap parses it.\n260: The proxy forwards each read before the tap parses it.\n261: The proxy forwards each read before the tap parses it.\n262: The proxy forwards each read before the tap parses it.\n263: The proxy forwards each read before the tap parses it.\n264: The proxy forwards each read before the tap parses it.\n265: The proxy forwards each read before the tap parses it.\n266: The proxy forwards each read before the tap parses it.\n267: The proxy forwards each read before the tap parses it.\n268: The proxy forwards each read before the tap parses it.\n269: The proxy forwards each read before the tap parses it.\n270: The proxy forwards each read before the tap parses it.\n271: The proxy forwards each read before the tap parses it.\n272: The proxy forwards each read before the tap parses it.\n273: The proxy forwards each read before the tap parses it.\n274: The proxy forwards each read before the tap parses it.\n275: The proxy forwards each read before the tap parses it.\n276: The proxy forwards each read before the tap parses it.\n277: The proxy forwards each read before the tap parses it.\n278: The proxy forwards each read before the tap parses it.\n279: The proxy forwards each read before the tap parses it.\n280: The proxy forwards each read before the tap parses it.\n281: The proxy forwards each read before the tap parses it.\n282: The proxy forwards each read before the tap parses it.\n283: The proxy forwards each read before the tap parses it.\n284: The proxy forwards each read before the tap parses it.\n285: The proxy forwards each read before the tap parses it.\n286: The proxy forwards each read before the tap parses it.\n287: The proxy forwards each read before the tap parses it.\n288: The proxy forwards each read before the tap parses it.\n289: The proxy forwards each read before the tap parses it.\n290: The proxy forwards each read before the tap parses it.\n291: The proxy forwards each read before the tap parses it.\n292: The proxy forwards each read before the tap parses it.\n293: The proxy forwards each read before the tap parses it.\n294: The proxy forwards each read before the tap parses it.\n295: The proxy forwards each read before the tap parses it.\n296: The proxy forwards each read before the tap parses it.\n297: The proxy forwards each read before the tap parses it.\n298: The proxy forwards each read before the tap parses it.\n299: The proxy forwards each read before the tap parses it.\n300: The proxy forwards each read before the tap parses it.\n301: The proxy forwards each read before the tap parses it.\n302: The proxy forwards each read before the tap parses it.\n303: The proxy forwards each read before the tap parses it.\n304: The proxy forwards each read before the tap parses it.\n305: The proxy forwards each read before the tap parses it.\n306: The proxy forwards each read before the tap parses it.\n307: The proxy forwards each read before the tap parses it.\n308: The proxy forwards each read before the tap parses it.\n309: The proxy forwards each read before the tap parses it.\n310: The proxy forwards each read before the tap parses it.\n311: The proxy forwards each read before the tap parses it.\n312: The proxy forwards each read before the tap parses it.\n313: The proxy forwards each read before the tap parses it.\n314: The proxy forwards each read before the tap parses it.\n315: The proxy forwards each read before the tap parses it.\n316: The proxy forwards each read before the tap parses it.\n317: The proxy forwards each read before the tap parses it.\n318: The proxy forwards each read before the tap parses it.\n319: The proxy forwards each read before the tap parses it.\n320: The proxy forwards each read before the tap parses it.\n321: The proxy forwards each read before the tap parses it.\n322: The proxy forwards each read before the tap parses it.\n323: The proxy forwards each read before the tap parses it.\n324: The proxy forwards each read before the tap parses it.\n325: The proxy forwards each read before the tap parses it.\n326: The proxy forwards each read before the tap parses it.\n327: The proxy forwards each read before the tap parses it.\n328: The proxy forwards each read before the tap parses it.\n329: The proxy forwards each read before the tap parses it.\n330: The proxy forwards each read before the tap parses it.\n331: The proxy forwards each read before the tap parses it.\n332: The proxy forwards each read before the tap parses it.\n333: The proxy forwards each read before the tap parses it.\n334: The proxy forwards each read before the tap parses it.\n335: The proxy forwards each read before the tap parses it.\n336: The proxy forwards each read before the tap parses it.\n337: The proxy forwards each read before the tap parses it.\n338: The proxy forwards each read before the tap parses it.\n339: The proxy forwards each read before the tap parses it.\n340: The proxy forwards each read before the tap parses it.\n341: The proxy forwards each read before the tap parses it.\n342: The proxy forwards each read before the tap parses it.\n343: The proxy forwards each read before the tap parses it.\n344: The proxy forwards each read before the tap parses it.\n345: The proxy forwards each read before the tap parses it.\n346: The proxy forwards each read before the tap parses it.\n347: The proxy forwards each read before the tap parses it.\n348: The proxy forwards each read before the tap parses it.\n349: The proxy forwards each read before the tap parses it.\n350: The proxy forwards each read before the tap parses it.\n351: The proxy forwards each read before the tap parses it.\n352: The proxy forwards each read before the tap parses it.\n353: The proxy forwards each read before the tap parses it.\n354: The proxy forwards each read before the tap parses it.\n355: The proxy forwards each read before the tap parses it.\n356: The proxy forwards each read before the tap parses it.\n357: The proxy forwards each read before the tap parses it.\n358: The proxy forwards each read before the tap parses it.\n359: The proxy forwards each read before the tap parses it.\n360: The proxy forwards each read before the tap parses it.\n361: The proxy forwards each read before the tap parses it.\n362: The proxy forwards each read before the tap parses it.\n363: The proxy forwards each read before the tap parses it.\n364: The proxy forwards each read before the tap parses it.\n365: The proxy forwards each read before the tap parses it.\n366: The proxy forwards each read before the tap parses it.\n367: The proxy forwards each read before the tap parses it.\n368: The proxy forwards each read before the tap parses it.\n369: The proxy forwards each read before the tap parses it.\n370: The proxy forwards each read before the tap parses it.\n371: The proxy forwards each read before the tap parses it.\n372: The proxy forwards each read before the tap parses it.\n373: The proxy forwards each read before the tap parses it.\n374: The proxy forwards each read before the tap parses it.\n375: The proxy forwards each read before the tap parses it.\n376: The proxy forwards each read before the tap parses it.\n377: The proxy forwards each read before the tap parses it.\n378: The proxy forwards each read before the tap parses it.\n379: The proxy forwards each read before the tap parses it.\n380: The proxy forwards each read before the tap parses it.\n381: The proxy forwards each read before the tap parses it.\n382: The proxy forwards each read before the tap parses it.\n383: The proxy forwards each read before the tap parses it.\n384: The proxy forwards each read before the tap parses it.\n385: The proxy forwards each read before the tap parses it.\n386: The proxy forwards each read before the tap parses it.\n387: The proxy forwards each read before the tap parses it.\n388: The proxy forwards each read before the tap parses it.\n389: The proxy forwards each read before the tap parses it.\n390: The proxy forwards each read before the tap parses it.\n391: The proxy forwards each read before the tap parses it.\n392: The proxy forwards each read before the tap parses it.\n393: The proxy forwards each read before the tap parses it.\n394: The proxy forwards each read before the tap parses it.\n395: The proxy forwards each read before the tap parses it.\n396: The proxy forwards each read before the tap parses it.\n397: The proxy forwards each read before the tap parses it.\n398: The proxy forwards each read before the tap parses it.\n399: The proxy forwards each read before the tap parses it.\n400: The proxy forwards each read before the tap parses it.\n401: The proxy forwards each read before the tap parses it.\n402: The proxy forwards each read before the tap parses it.\n403: The proxy forwards each read before the tap parses it.\n404: The proxy forwards each read before the tap parses it.\n405: The proxy forwards each read before the tap parses it.\n406: The proxy forwards each read before the tap parses it.\n407: The proxy forwards each read before the tap parses it.\n408: The proxy forwards each read before the tap parses it.\n409: The proxy forwards each read before the tap parses it.\n410: The proxy forwards each read before the tap parses it.\n411: The proxy forwards each read before the tap parses it.\n412: The proxy forwards each read before the tap parses it.\n413: The proxy forwards each read before the tap parses it.\n414: The proxy forwards each read before the tap parses it.\n415: The proxy forwards each read before the tap parses it.\n416: The proxy forwards each read before the tap parses it.\n417: The proxy forwards each read before the tap parses it.\n418: The proxy forwards each read before the tap parses it.\n419: The proxy forwards each read before the tap parses it.\n420: The proxy forwards each read before the tap parses it.\n421: The proxy forwards each read before the tap parses it.\n422: The proxy forwards each read before the tap parses it.\n423: The proxy forwards each read before the tap parses it.\n424: The proxy forwards each read before the tap parses it.\n425: The proxy forwards each read before the tap parses it.\n426: The proxy forwards each read before the tap parses it.\n427: The proxy forwards each read before the tap parses it.\n428: The proxy forwards each read before the tap parses it.\n429: The proxy forwards each read before the tap parses it.\n430: The proxy forwards each read before the tap parses it.\n431: The proxy forwards each read before the tap parses it.\n432: The proxy forwards each read before the tap parses it.\n433: The proxy forwards each read before the tap parses it.\n434: The proxy forwards each read before the tap parses it.\n435: The proxy forwards each read before the tap parses it.\n436: The proxy forwards each read before the tap parses it.\n437: The proxy forwards each read before the tap parses it.\n438: The proxy forwards each read before the tap parses it.\n439: The proxy forwards each read before the tap parses it.\n440: The proxy forwards each read before the tap parses it.\n441: The proxy forwards each read before the tap parses it.\n442: The proxy forwards each read before the tap parses it.\n443: The proxy forwards each read before the tap parses it.\n444: The proxy forwards each read before the tap parses it.\n445: The proxy forwards each read before the tap parses it.\n446: The proxy forwards each read before the tap parses it.\n447: The proxy forwards each read before the tap parses it.\n448: The proxy forwards each read before the tap parses it.\n449: The proxy forwards each read before the tap parses it.\n450: The proxy forwards each read before the tap parses it.\n451: The proxy forwards each read before the tap parses it.\n452: The proxy forwards each read before the tap parses it.\n453: The proxy forwards each read before the tap parses it.\n454: The proxy forwards each read before the tap parses it.\n455: The proxy forwards each read before the tap parses it.\n456: The proxy forwards each read before the tap parses it.\n457: The proxy forwards each read before the tap parses it.\n458: The proxy forwards each read before the tap parses it.\n459: The proxy forwards each read before the tap parses it.\n460: The proxy forwards each read before the tap parses it.\n461: The proxy forwards each read before the tap parses it.\n462: The proxy forwards each read before the tap parses it.\n463: The proxy forwards each read before the tap parses it.\n464: The proxy forwards each read before the tap parses it.\n465: The proxy forwards each read before the tap parses it.\n466: The proxy forwards each read before the tap parses it.\n467: The proxy forwards each read before the tap parses it.\n468: The proxy forwards each read before the tap parses it.\n469: The proxy forwards each read before the tap parses it.\n470: The proxy forwards each read before the tap parses it.\n471: The proxy forwards each read before the tap parses it.\n472: The proxy forwards each read before the tap parses it.\n473: The proxy forwards each read before the tap parses it.\n474: The proxy forwards each read before the tap parses it.\n475: The proxy forwards each read before the tap parses it.\n476: The proxy forwards each read before the tap parses it.\n477: The proxy forwards each read before the tap parses it.\n478: The proxy forwards each read before the tap parses it.\n479: The proxy forwards each read before the tap parses it.\n480: The proxy forwards each read before the tap parses it.\n481: The proxy forwards each read before the tap parses it.\n482: The proxy forwards each read before the tap parses it.\n483: The proxy forwards each read before the tap parses it.\n484: The proxy forwards each read before the tap parses it.\n485: The proxy forwards each read before the tap parses it.\n486: The proxy forwards each read before the tap parses it.\n487: The proxy forwards each read before the tap parses it.\n488: The proxy forwards each read before the tap parses it.\n489: The proxy forwards each read before the tap parses it.\n490: The proxy forwards each read before the tap parses it.\n491: The proxy forwards each read before the tap parses it.\n492: The proxy forwards each read before the tap parses it.\n493: The proxy forwards each read before the tap parses it.\n494: The proxy forwards each read before the tap parses it.\n495: The proxy forwards each read before the tap parses it.\n496: The proxy forwards each read before the tap parses it.\n497: The proxy forwards each read before the tap parses it.\n498: The proxy forwards each read before the tap parses it.\n499: The proxy forwards each read before the tap parses it.\n",
+                "role": "system"
+              },
+              {
+                "content": "Résumé 🦀 — fix the flaky test",
+                "role": "user"
+              }
+            ],
+            "model": "gpt-5.4",
+            "stream": true,
+            "temperature": 0.2
+          },
+          "response": {
+            "events": [
+              {
+                "data": {
+                  "choices": [
+                    {
+                      "delta": {
+                        "content": "Done."
+                      },
+                      "index": 0
+                    }
+                  ]
+                }
+              },
+              {
+                "data": {
+                  "choices": [],
+                  "usage": {
+                    "completion_tokens": 3,
+                    "prompt_tokens": 7012
+                  }
+                }
+              },
+              {
+                "data": "[DONE]"
+              }
+            ],
+            "status": 200,
+            "text": "Done."
+          }
+        },
+        {
+          "stepIndex": 2,
+          "kind": "mcp_tool_call",
+          "name": "tools/call:read_file",
+          "modelOrServer": "mcp://fixture-fs",
+          "cassetteKey": "4c27e0ad1b5fad937858d2853e0b12d9003176768fcda922766aca90b5dc8c95",
+          "startedAtMs": 1764600000500,
+          "durationMs": 40,
+          "ttftMs": null,
+          "inputTokens": 0,
+          "outputTokens": 0,
+          "costMicrodollars": 0,
+          "replayedFromCassette": false,
+          "request": {
+            "method": "tools/call",
+            "params": {
+              "arguments": {
+                "limit": 1e21,
+                "path": "src/東京.rs",
+                "ratio": 0.1
+              },
+              "name": "read_file"
+            }
+          },
+          "response": {
+            "result": {
+              "content": [
+                {
+                  "text": "line two\ttab",
+                  "type": "text"
+                }
+              ],
+              "isError": false
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

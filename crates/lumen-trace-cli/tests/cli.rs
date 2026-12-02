@@ -154,3 +154,152 @@ fn committed_demo_bundle_matches_a_fresh_export() {
     let fresh: Value = serde_json::from_slice(&out.stdout).expect("json");
     assert_eq!(fresh, committed);
 }
+
+fn fixtures_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+}
+
+/// Builds the archive behind `fixtures/sample.trace`: the demo runs plus a recorded live run with a
+/// chunked 28 KB request, MCP steps, and text and numbers that canonical JSON must carry exactly.
+fn build_sample_archive(dest: &Path) {
+    use std::fmt::Write as _;
+
+    use lumen_trace_format::{RunMetadata, StepInput, StepKind, TraceArchive};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = demo_archive(dir.path());
+    let mut archive = TraceArchive::open(&path).expect("open");
+    archive
+        .ensure_run(&RunMetadata {
+            run_id: "run_live".to_owned(),
+            agent_name: "coding-agent".to_owned(),
+            created_at_ms: 1_764_600_000_000,
+            parent_run_id: None,
+            fork_step_index: None,
+        })
+        .expect("run");
+    let mut system = String::new();
+    for i in 0..500 {
+        writeln!(
+            system,
+            "{i:03}: The proxy forwards each read before the tap parses it."
+        )
+        .expect("write to string");
+    }
+    let step = |kind, name: &str, target: &str, at: i64, request, response| StepInput {
+        step_index: 0,
+        kind,
+        name: name.to_owned(),
+        model_or_server: target.to_owned(),
+        started_at_ms: at,
+        duration_ms: 40,
+        ttft_ms: None,
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_microdollars: 0,
+        replayed_from_cassette: false,
+        request_json: request,
+        response_json: response,
+    };
+    let mut completion = step(
+        StepKind::LlmCompletion,
+        "POST /v1/chat/completions",
+        "gpt-5.4",
+        1_764_600_000_100,
+        json!({"model": "gpt-5.4", "stream": true, "temperature": 0.2, "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": "Résumé 🦀 — fix the flaky test"},
+        ]}),
+        json!({"status": 200, "text": "Done.", "events": [
+            {"data": {"choices": [{"index": 0, "delta": {"content": "Done."}}]}},
+            {"data": {"choices": [], "usage": {"prompt_tokens": 7_012, "completion_tokens": 3}}},
+            {"data": "[DONE]"},
+        ]}),
+    );
+    completion.ttft_ms = Some(120);
+    completion.duration_ms = 380;
+    completion.input_tokens = 7_012;
+    completion.output_tokens = 3;
+    let steps = [
+        step(
+            StepKind::McpRequest,
+            "initialize",
+            "mcp://fixture-fs",
+            1_764_600_000_010,
+            json!({"method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}}}),
+            json!({"result": {"serverInfo": {"name": "fixture-fs", "version": "1.0.0"}}}),
+        ),
+        completion,
+        step(
+            StepKind::McpToolCall,
+            "tools/call:read_file",
+            "mcp://fixture-fs",
+            1_764_600_000_500,
+            json!({"method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "src/東京.rs", "ratio": 0.1, "limit": 1e21}}}),
+            json!({"result": {"content": [{"type": "text", "text": "line\u{2028}two\ttab"}], "isError": false}}),
+        ),
+    ];
+    for step in &steps {
+        archive.append_next_step("run_live", step).expect("append");
+    }
+    drop(archive);
+    let conn = Connection::open(&path).expect("sqlite");
+    conn.execute_batch("VACUUM").expect("vacuum");
+    drop(conn);
+    std::fs::copy(&path, dest).expect("write fixture");
+}
+
+/// `fixtures/sample.trace` is the archive the TypeScript reader (`readTraceArchive`) is tested on, and
+/// it must export to `fixtures/sample-bundle.json`, which that test compares against. Rebuild both with
+/// `LUMEN_TRACE_UPDATE_FIXTURES=1 cargo test -p lumen-trace --test cli sample`, then `mise run fmt` (the
+/// comparison is of parsed JSON, so formatting does not matter to it).
+#[test]
+fn committed_sample_archive_exports_to_the_committed_bundle() {
+    let fixture = fixtures_dir().join("sample.trace");
+    let bundle = fixtures_dir().join("sample-bundle.json");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let copy = dir.path().join("sample.trace");
+    if std::env::var_os("LUMEN_TRACE_UPDATE_FIXTURES").is_some() {
+        build_sample_archive(&fixture);
+        std::fs::copy(&fixture, &copy).expect("copy");
+        let out = lumen_trace(
+            &["export", copy.to_str().expect("utf-8"), "-o"]
+                .into_iter()
+                .chain([bundle.to_str().expect("utf-8")])
+                .collect::<Vec<_>>(),
+        );
+        assert!(out.status.success());
+    }
+    // Work on a copy: opening an archive may create `-wal` and `-shm` files beside it.
+    std::fs::copy(&fixture, &copy).expect("copy");
+    let path = copy.to_str().expect("utf-8");
+    assert!(lumen_trace(&["verify", path]).status.success());
+    let out = lumen_trace(&["export", path]);
+    assert!(out.status.success());
+    let committed: Value =
+        serde_json::from_str(&std::fs::read_to_string(&bundle).expect("bundle")).expect("json");
+    let fresh: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(fresh, committed);
+
+    // The reader must meet every codec, and a database left in WAL mode.
+    let conn = Connection::open(&copy).expect("sqlite");
+    let codecs = |table: &str| -> Vec<String> {
+        conn.prepare(&format!(
+            "SELECT DISTINCT codec FROM {table} ORDER BY codec"
+        ))
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+    };
+    assert_eq!(codecs("blobs"), ["chunked", "deflate", "none"]);
+    assert_eq!(codecs("chunks"), ["deflate"]);
+    let header = std::fs::read(&fixture).expect("fixture");
+    assert_eq!(
+        (header[18], header[19]),
+        (2, 2),
+        "WAL mode in the file header"
+    );
+}
