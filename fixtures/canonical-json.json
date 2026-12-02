@@ -1,0 +1,62 @@
+[
+  {
+    "name": "integers",
+    "input": "[0, -0, 1, -1, 42, 9007199254740991, -9007199254740991]",
+    "canonical": "[0,0,1,-1,42,9007199254740991,-9007199254740991]",
+    "cassetteKey": "8fbd0279b54f5bf1c325f6d7a0d2b59e319bcd275b2ee13400a6b465f004866d"
+  },
+  {
+    "name": "floats that look like integers",
+    "input": "[1.0, -2.50, 100e-2, 1E+2, 0.0]",
+    "canonical": "[1,-2.5,1,100,0]",
+    "cassetteKey": "560154d5390a3ab73cb2b7ea51ad1a78b16f7e6196c54c1d21bd096c4df7db0a"
+  },
+  {
+    "name": "shortest round-trip digits",
+    "input": "[0.1, 0.2, 0.30000000000000004, 4.35, 333333333.33333329, 1.7976931348623157e308, 5e-324]",
+    "canonical": "[0.1,0.2,0.30000000000000004,4.35,333333333.3333333,1.7976931348623157e+308,5e-324]",
+    "cassetteKey": "b7ed07f48a970b6cb7431db39f177a5c0dc799e7b898edcf0852e3a9961e0af3"
+  },
+  {
+    "name": "exponent thresholds",
+    "input": "[1e20, 1e21, 123456789012345680000, 1e-6, 1e-7, 0.000001234, -1e-7, 1e+30, 2.5e-8]",
+    "canonical": "[100000000000000000000,1e+21,123456789012345680000,0.000001,1e-7,0.000001234,-1e-7,1e+30,2.5e-8]",
+    "cassetteKey": "e849399b5d42312b040d2237ad6455f4a45329662193f373752598e115b3bc86"
+  },
+  {
+    "name": "integers beyond 2^53 lose precision as doubles",
+    "input": "[9007199254740993, 12345678901234567890, 123456789012345678901234567890, -18446744073709551615]",
+    "canonical": "[9007199254740992,12345678901234567000,1.2345678901234568e+29,-18446744073709552000]",
+    "cassetteKey": "758a2cb5c21759bc4b381c44632d297913a07b3af924af5ba9698986b37feb7e"
+  },
+  {
+    "name": "RFC 8785 key order is UTF-16 code units",
+    "input": "{\"\\u20ac\": \"Euro Sign\", \"\\r\": \"Carriage Return\", \"\\ufb33\": \"Hebrew Letter Dalet With Dagesh\", \"1\": \"One\", \"\\ud83d\\ude00\": \"Emoji: Grinning Face\", \"\\u0080\": \"Control\", \"\\u00f6\": \"Latin Small Letter O With Diaeresis\"}",
+    "canonical": "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\":\"Control\",\"ö\":\"Latin Small Letter O With Diaeresis\",\"€\":\"Euro Sign\",\"😀\":\"Emoji: Grinning Face\",\"דּ\":\"Hebrew Letter Dalet With Dagesh\"}",
+    "cassetteKey": "35ee0fc8e7b98e52ddc0d13c9c12286ee67b5ff1a3fea8d641320e5563724df1"
+  },
+  {
+    "name": "supplementary plane sorts before U+E000..U+FFFF",
+    "input": "{\"\\uffff\": 1, \"\\ud800\\udc00\": 2, \"\\ue000\": 3, \"z\": 4, \"\": 5}",
+    "canonical": "{\"\":5,\"z\":4,\"𐀀\":2,\"\":3,\"￿\":1}",
+    "cassetteKey": "6e769faad152a81e86122e493d1144bf62ad4074569d1e9935aae490989560dc"
+  },
+  {
+    "name": "nested key permutation",
+    "input": "{\"b\": {\"z\": [3, {\"y\": 1, \"x\": 2}], \"a\": null}, \"a\": [true, false, {}], \"c\": []}",
+    "canonical": "{\"a\":[true,false,{}],\"b\":{\"a\":null,\"z\":[3,{\"x\":2,\"y\":1}]},\"c\":[]}",
+    "cassetteKey": "006d26838afe8468f8c7f46ca1a611c33bb17c194d0d027f52917e960128d6d7"
+  },
+  {
+    "name": "string escapes",
+    "input": "[\"\\u0000\\u001f\\b\\f\\n\\r\\t\", \"/\\\\\\\"\", \"\\u007f\\u2028\\u2029\", \"é 안녕 🦀\"]",
+    "canonical": "[\"\\u0000\\u001f\\b\\f\\n\\r\\t\",\"/\\\\\\\"\",\"  \",\"é 안녕 🦀\"]",
+    "cassetteKey": "7b7c828b518666521dab0bd5373c5a18b5ca9f9a2b46d08b42940fc819da9561"
+  },
+  {
+    "name": "LLM request with temperature 1.0",
+    "input": "{\"model\": \"claude-sonnet-4-6\", \"temperature\": 1.0, \"top_p\": 0.95, \"max_tokens\": 1024, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}]}",
+    "canonical": "{\"max_tokens\":1024,\"messages\":[{\"content\":\"hi\",\"role\":\"user\"}],\"model\":\"claude-sonnet-4-6\",\"temperature\":1,\"top_p\":0.95}",
+    "cassetteKey": "5188d37d5b577735a8ee4666a280a56e935ba09646f276ffcfb7e3faf27978df"
+  }
+]

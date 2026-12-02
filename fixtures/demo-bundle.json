@@ -1,0 +1,160 @@
+{
+  "format": "lumen-trace.bundle",
+  "version": 1,
+  "runs": [
+    {
+      "runId": "run_01jdx9root",
+      "agentName": "incident-triage-agent",
+      "createdAtMs": 1764590000000,
+      "parentRunId": null,
+      "forkStepIndex": null,
+      "steps": [
+        {
+          "stepIndex": 0,
+          "kind": "llm_completion",
+          "name": "classify_alert",
+          "modelOrServer": "claude-sonnet-4-6",
+          "cassetteKey": "9900e395cac67ad6b3d1a2eac82ec6efc2be35fe3a14297bd8235d0cd5427e6d",
+          "startedAtMs": 1764590000010,
+          "durationMs": 480,
+          "ttftMs": 112,
+          "inputTokens": 1450,
+          "outputTokens": 210,
+          "costMicrodollars": 7500,
+          "replayedFromCassette": false,
+          "request": {
+            "messages": [
+              {
+                "content": "Investigate checkout p99 spike",
+                "role": "user"
+              }
+            ]
+          },
+          "response": {
+            "tool_call": "query_recent_deploys"
+          }
+        },
+        {
+          "stepIndex": 1,
+          "kind": "mcp_tool_call",
+          "name": "tools/call:query_recent_deploys",
+          "modelOrServer": "mcp://deploy-ledger",
+          "cassetteKey": "4256d9f47e154cf40b19d751ae82c3a70a419a1c8e1cd6ec77a29866b4041643",
+          "startedAtMs": 1764590000500,
+          "durationMs": 42,
+          "ttftMs": null,
+          "inputTokens": 0,
+          "outputTokens": 0,
+          "costMicrodollars": 0,
+          "replayedFromCassette": false,
+          "request": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {
+              "service": "checkout"
+            }
+          },
+          "response": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "result": {
+              "changed": ["retry_policy.rs"],
+              "sha": "8f29c1a"
+            }
+          }
+        },
+        {
+          "stepIndex": 2,
+          "kind": "llm_completion",
+          "name": "synthesize_remediation",
+          "modelOrServer": "claude-sonnet-4-6",
+          "cassetteKey": "72bc1e176dd11a26df4b37c195125bd2325fef53e2760c83d546e3335a6e0181",
+          "startedAtMs": 1764590000560,
+          "durationMs": 690,
+          "ttftMs": 134,
+          "inputTokens": 2180,
+          "outputTokens": 340,
+          "costMicrodollars": 11640,
+          "replayedFromCassette": false,
+          "request": {
+            "messages": [
+              {
+                "content": "sha 8f29c1a",
+                "role": "tool"
+              }
+            ]
+          },
+          "response": {
+            "confidence": 0.94,
+            "decision": "propose_rollback"
+          }
+        }
+      ]
+    },
+    {
+      "runId": "run_01jdx9fork",
+      "agentName": "incident-triage-agent",
+      "createdAtMs": 1764590020000,
+      "parentRunId": "run_01jdx9root",
+      "forkStepIndex": 2,
+      "steps": [
+        {
+          "stepIndex": 0,
+          "kind": "llm_completion",
+          "name": "classify_alert",
+          "modelOrServer": "claude-sonnet-4-6",
+          "cassetteKey": "9900e395cac67ad6b3d1a2eac82ec6efc2be35fe3a14297bd8235d0cd5427e6d",
+          "startedAtMs": 1764590020000,
+          "durationMs": 0,
+          "ttftMs": 0,
+          "inputTokens": 1450,
+          "outputTokens": 210,
+          "costMicrodollars": 0,
+          "replayedFromCassette": true,
+          "request": {
+            "messages": [
+              {
+                "content": "Investigate checkout p99 spike",
+                "role": "user"
+              }
+            ]
+          },
+          "response": {
+            "tool_call": "query_recent_deploys"
+          }
+        },
+        {
+          "stepIndex": 1,
+          "kind": "mcp_tool_call",
+          "name": "tools/call:query_recent_deploys",
+          "modelOrServer": "mcp://deploy-ledger",
+          "cassetteKey": "4256d9f47e154cf40b19d751ae82c3a70a419a1c8e1cd6ec77a29866b4041643",
+          "startedAtMs": 1764590020000,
+          "durationMs": 0,
+          "ttftMs": 0,
+          "inputTokens": 0,
+          "outputTokens": 0,
+          "costMicrodollars": 0,
+          "replayedFromCassette": true,
+          "request": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {
+              "service": "checkout"
+            }
+          },
+          "response": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "result": {
+              "changed": ["retry_policy.rs"],
+              "sha": "8f29c1a"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

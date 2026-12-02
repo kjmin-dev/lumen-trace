@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -11,7 +12,30 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-pub const TRACE_SCHEMA_VERSION: u32 = 1;
+mod chunking;
+
+/// Version 2 added the `chunks` table and the `chunked` blob codec. Opening a version 1 archive upgrades
+/// it in place (the change is additive); archives newer than this build are refused.
+pub const TRACE_SCHEMA_VERSION: u32 = 2;
+
+/// Decoded chunk bytes `verify_integrity` keeps in memory for reuse while reassembling blobs.
+const VERIFY_CHUNK_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Stored bytes and rows `verify_integrity` reads before decoding them as one parallel batch.
+const VERIFY_BATCH_BYTES: usize = 32 * 1024 * 1024;
+const VERIFY_BATCH_ROWS: usize = 4_096;
+
+impl TraceFormatError {
+    /// Whether the error means stored data failed verification, as opposed to an I/O or SQLite failure.
+    pub const fn is_integrity_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::IntegrityMismatch { .. }
+                | Self::CorruptBlob { .. }
+                | Self::UnsupportedCodec(_)
+                | Self::DanglingBlobReference { .. }
+        )
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum TraceFormatError {
@@ -19,14 +43,26 @@ pub enum TraceFormatError {
     Sqlite(#[from] rusqlite::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("compression io error: {0}")]
+    #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
     #[error("unsupported compression codec `{0}`")]
     UnsupportedCodec(String),
     #[error("blob integrity mismatch for `{expected}` (computed `{actual}`)")]
     IntegrityMismatch { expected: String, actual: String },
+    #[error("blob `{digest}` is corrupt: {reason}")]
+    CorruptBlob { digest: String, reason: String },
+    #[error("step {step_index} of run `{run_id}` references missing blob `{digest}`")]
+    DanglingBlobReference {
+        run_id: String,
+        step_index: u32,
+        digest: String,
+    },
     #[error("run `{0}` does not exist")]
     MissingRun(String),
+    #[error(
+        "archive schema version `{0}` is newer than this build supports ({TRACE_SCHEMA_VERSION})"
+    )]
+    UnsupportedSchemaVersion(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +102,8 @@ impl StepKind {
 pub enum BlobCodec {
     None,
     Deflate,
+    /// The payload is a manifest: the 32-byte SHA-256 digests of the blob's chunks, in order.
+    Chunked,
 }
 
 impl BlobCodec {
@@ -73,6 +111,7 @@ impl BlobCodec {
         match self {
             Self::None => "none",
             Self::Deflate => "deflate",
+            Self::Chunked => "chunked",
         }
     }
 
@@ -80,6 +119,7 @@ impl BlobCodec {
         match raw {
             "none" => Ok(Self::None),
             "deflate" => Ok(Self::Deflate),
+            "chunked" => Ok(Self::Chunked),
             other => Err(TraceFormatError::UnsupportedCodec(other.to_owned())),
         }
     }
@@ -142,21 +182,36 @@ pub struct RunSummary {
 
 /// Computes a deterministic SHA-256 hex digest over canonicalized JSON (recursively sorted object keys).
 pub fn compute_cassette_key(kind: StepKind, target: &str, canonical_request: &Value) -> String {
-    let mut canonical = String::new();
-    write_canonical_json(canonical_request, &mut canonical);
     let mut hasher = Sha256::new();
     hasher.update(kind.as_str().as_bytes());
     hasher.update(b":");
     hasher.update(target.as_bytes());
     hasher.update(b":");
-    hasher.update(canonical.as_bytes());
-    hex_encode(&hasher.finalize())
+    // Stream the canonical text into the hash rather than materializing it: requests run to megabytes.
+    let mut sink = BufferedHasher::new(hasher);
+    write_canonical_json(canonical_request, &mut sink);
+    sink.finish()
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex_encode(&hasher.finalize())
+    hex_encode(&sha256(bytes))
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// Stores small or incompressible bytes raw and the rest zlib-deflated.
+fn encode_leaf(raw: &[u8]) -> Result<(BlobCodec, Vec<u8>), TraceFormatError> {
+    if raw.len() >= 128 {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(raw)?;
+        let compressed = encoder.finish()?;
+        if compressed.len() < raw.len() {
+            return Ok((BlobCodec::Deflate, compressed));
+        }
+    }
+    Ok((BlobCodec::None, raw.to_vec()))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -167,45 +222,202 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn write_canonical_json(value: &Value, out: &mut String) {
+/// Where canonical JSON text goes: a buffer, or straight into a hash.
+trait CanonicalSink {
+    fn put(&mut self, bytes: &[u8]);
+}
+
+impl CanonicalSink for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+/// Feeds a hash in 64 KiB blocks: escaping emits many few-byte pieces, and hashing each one separately
+/// costs more than copying it.
+struct BufferedHasher {
+    hasher: Sha256,
+    buf: Vec<u8>,
+}
+
+impl BufferedHasher {
+    const BLOCK: usize = 64 * 1024;
+
+    fn new(hasher: Sha256) -> Self {
+        Self {
+            hasher,
+            buf: Vec::with_capacity(Self::BLOCK),
+        }
+    }
+
+    fn finish(mut self) -> String {
+        self.hasher.update(&self.buf);
+        hex_encode(&self.hasher.finalize())
+    }
+}
+
+impl CanonicalSink for BufferedHasher {
+    fn put(&mut self, bytes: &[u8]) {
+        if self.buf.len() + bytes.len() > Self::BLOCK {
+            self.hasher.update(&self.buf);
+            self.buf.clear();
+        }
+        if bytes.len() >= Self::BLOCK {
+            self.hasher.update(bytes);
+        } else {
+            self.buf.extend_from_slice(bytes);
+        }
+    }
+}
+
+fn write_canonical_json(value: &Value, out: &mut impl CanonicalSink) {
     match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => {
-            if let Ok(encoded) = serde_json::to_string(s) {
-                out.push_str(&encoded);
+        Value::Null => out.put(b"null"),
+        Value::Bool(b) => out.put(if *b { b"true" } else { b"false" }),
+        Value::Number(n) => {
+            // Integers JavaScript holds exactly print the same in both; serde_json uses itoa for them.
+            const MAX_SAFE: u64 = (1 << 53) - 1;
+            let integral_float = n
+                .as_f64()
+                .filter(|f| n.is_f64() && f.fract() == 0.0 && f.abs() <= MAX_SAFE as f64);
+            if n.as_u64().is_some_and(|v| v <= MAX_SAFE)
+                || n.as_i64().is_some_and(|v| v.unsigned_abs() <= MAX_SAFE)
+            {
+                let _ = serde_json::to_writer(SinkWriter(out), n);
+            } else if let Some(f) = integral_float {
+                // `1.0` and `-0.0` print as `1` and `0`, as JavaScript prints them.
+                let _ = serde_json::to_writer(SinkWriter(out), &(f as i64));
+            } else {
+                let mut text = String::new();
+                write_ecmascript_number(n, &mut text);
+                out.put(text.as_bytes());
             }
         }
+        Value::String(s) => write_json_string(s, out),
         Value::Array(items) => {
-            out.push('[');
+            out.put(b"[");
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
-                    out.push(',');
+                    out.put(b",");
                 }
                 write_canonical_json(item, out);
             }
-            out.push(']');
+            out.put(b"]");
         }
         Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort_unstable();
-            out.push('{');
-            for (idx, key) in keys.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
+            out.put(b"{");
+            // serde_json's default map iterates in byte order, which is already UTF-16 order unless keys
+            // mix supplementary-plane characters with U+E000..U+FFFF; sort only when it is not.
+            if map
+                .iter()
+                .is_sorted_by(|(a, _), (b, _)| utf16_order(a, b).is_le())
+            {
+                for (idx, (key, val)) in map.iter().enumerate() {
+                    write_canonical_entry(idx, key, val, out);
                 }
-                if let Ok(encoded_key) = serde_json::to_string(key) {
-                    out.push_str(&encoded_key);
-                }
-                out.push(':');
-                if let Some(val) = map.get(*key) {
-                    write_canonical_json(val, out);
+            } else {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_unstable_by(|(a, _), (b, _)| utf16_order(a, b));
+                for (idx, (key, val)) in entries.into_iter().enumerate() {
+                    write_canonical_entry(idx, key, val, out);
                 }
             }
-            out.push('}');
+            out.put(b"}");
         }
     }
+}
+
+fn write_canonical_entry(idx: usize, key: &str, val: &Value, out: &mut impl CanonicalSink) {
+    if idx > 0 {
+        out.put(b",");
+    }
+    write_json_string(key, out);
+    out.put(b":");
+    write_canonical_json(val, out);
+}
+
+/// UTF-16 code unit order, as JavaScript's default sort and RFC 8785 require. It equals UTF-8 byte order
+/// except when a supplementary-plane character meets one in U+E000..U+FFFF, which needs 4 vs 3 UTF-8
+/// bytes but sorts the other way in UTF-16 (surrogates are 0xD800..0xDFFF).
+fn utf16_order(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() || b.is_ascii() {
+        // One side all below U+0080 cannot reach the case above.
+        a.as_bytes().cmp(b.as_bytes())
+    } else {
+        a.encode_utf16().cmp(b.encode_utf16())
+    }
+}
+
+/// Lets serde_json's serializer write straight into a sink.
+struct SinkWriter<'a, S: CanonicalSink>(&'a mut S);
+
+impl<S: CanonicalSink> Write for SinkWriter<'_, S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.put(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `JSON.stringify` of a string. serde_json escapes exactly the same set (`"`, `\\`, and controls below
+/// U+0020, with the same short forms and lowercase `\u00xx`), which
+/// `json_string_escaping_follows_ecmascript_quote_json_string` pins down.
+fn write_json_string(s: &str, out: &mut impl CanonicalSink) {
+    // Writing a `str` into an infallible sink cannot fail.
+    let _ = serde_json::to_writer(SinkWriter(out), s);
+}
+
+/// Writes `n` exactly as ECMAScript `Number.prototype.toString` (and so `JSON.stringify`) would after
+/// `JSON.parse`: every JSON number is an IEEE-754 double, printed with the shortest round-trip digits,
+/// plain notation for `1e-7 <= |x| < 1e21`, and exponent notation otherwise (RFC 8785 section 3.2.2.3).
+fn write_ecmascript_number(n: &serde_json::Number, out: &mut String) {
+    let value = n.as_f64().unwrap_or(0.0);
+    if value == 0.0 || !value.is_finite() {
+        out.push('0');
+        return;
+    }
+    if value < 0.0 {
+        out.push('-');
+    }
+    // Rust's `{:e}` prints the shortest digits that round-trip, e.g. `1.2345e3`, `5e-324`.
+    let scientific = format!("{:e}", value.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let k = digits.len() as i32;
+    let n = exponent.parse::<i32>().unwrap_or(0) + 1;
+    if k <= n && n <= 21 {
+        out.push_str(&digits);
+        out.extend(std::iter::repeat_n('0', (n - k) as usize));
+    } else if 0 < n && n <= 21 {
+        out.push_str(&digits[..n as usize]);
+        out.push('.');
+        out.push_str(&digits[n as usize..]);
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.");
+        out.extend(std::iter::repeat_n('0', (-n) as usize));
+        out.push_str(&digits);
+    } else {
+        out.push_str(&digits[..1]);
+        if k > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        let exponent = n - 1;
+        let sign = if exponent < 0 { '-' } else { '+' };
+        let _ = write!(out, "e{sign}{}", exponent.abs());
+    }
+}
+
+/// Canonical JSON text used for cassette keys: recursively sorted keys, no whitespace, ECMAScript numbers.
+/// Identical to `canonicalizeJson` in `@lumen-trace/core` for every input both runtimes can parse.
+pub fn canonical_json(value: &Value) -> String {
+    let mut out = Vec::new();
+    write_canonical_json(value, &mut out);
+    // Only whole UTF-8 strings and ASCII punctuation are ever written.
+    String::from_utf8(out).unwrap_or_default()
 }
 
 pub struct TraceArchive {
@@ -245,6 +457,13 @@ impl TraceArchive {
                  payload BLOB NOT NULL
              );
 
+             CREATE TABLE IF NOT EXISTS chunks (
+                 sha256 TEXT PRIMARY KEY,
+                 codec TEXT NOT NULL,
+                 raw_size INTEGER NOT NULL,
+                 payload BLOB NOT NULL
+             );
+
              CREATE TABLE IF NOT EXISTS runs (
                  run_id TEXT PRIMARY KEY,
                  agent_name TEXT NOT NULL,
@@ -272,10 +491,30 @@ impl TraceArchive {
                  PRIMARY KEY (run_id, step_index)
              );
 
-             CREATE INDEX IF NOT EXISTS idx_steps_cassette ON steps(cassette_key);",
+             -- Cassette lookups only need live-recorded steps: a replayed step is a copy of one. Leaving
+             -- replayed rows out keeps a fork from inserting one entry per copied step at random index
+             -- positions, and ordering by time inside the key makes the newest recording the first entry.
+             DROP INDEX IF EXISTS idx_steps_cassette;
+             CREATE INDEX IF NOT EXISTS idx_steps_live_cassette
+                 ON steps(cassette_key, started_at_ms) WHERE replayed_from_cassette = 0;",
         )?;
+        let stored: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(version) = stored
+            && version
+                .parse::<u32>()
+                .map_or(true, |v| v > TRACE_SCHEMA_VERSION)
+        {
+            return Err(TraceFormatError::UnsupportedSchemaVersion(version));
+        }
         self.conn.execute(
-            "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?1)",
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
             params![TRACE_SCHEMA_VERSION.to_string()],
         )?;
         Ok(())
@@ -296,70 +535,82 @@ impl TraceArchive {
         Ok(())
     }
 
+    /// Stores `raw` under its SHA-256 digest (once) and returns the digest. Payloads of at least 16 KiB
+    /// are split into content-defined chunks stored once each across the whole archive, so a prompt
+    /// prefix every request repeats costs its bytes a single time.
     pub fn put_blob(&mut self, raw: &[u8]) -> Result<String, TraceFormatError> {
         let digest = sha256_hex(raw);
         let exists: Option<i64> = self
             .conn
-            .query_row(
-                "SELECT 1 FROM blobs WHERE sha256 = ?1",
-                params![digest],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT 1 FROM blobs WHERE sha256 = ?1")?
+            .query_row(params![digest], |row| row.get(0))
             .optional()?;
         if exists.is_some() {
             return Ok(digest);
         }
 
-        let (codec, stored) = if raw.len() >= 128 {
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-            encoder.write_all(raw)?;
-            let compressed = encoder.finish()?;
-            if compressed.len() < raw.len() {
-                (BlobCodec::Deflate, compressed)
-            } else {
-                (BlobCodec::None, raw.to_vec())
+        let tx = self.conn.transaction()?;
+        let (codec, stored) = if raw.len() >= chunking::CHUNKING_THRESHOLD {
+            let parts = chunking::chunks(raw);
+            let mut manifest = Vec::with_capacity(parts.len() * 32);
+            let mut insert_chunk = tx.prepare_cached(
+                "INSERT OR IGNORE INTO chunks (sha256, codec, raw_size, payload) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for part in parts {
+                let chunk_digest = sha256(part);
+                let (chunk_codec, chunk_payload) = encode_leaf(part)?;
+                insert_chunk.execute(params![
+                    hex_encode(&chunk_digest),
+                    chunk_codec.as_str(),
+                    part.len() as i64,
+                    chunk_payload
+                ])?;
+                manifest.extend_from_slice(&chunk_digest);
             }
+            drop(insert_chunk);
+            (BlobCodec::Chunked, manifest)
         } else {
-            (BlobCodec::None, raw.to_vec())
+            encode_leaf(raw)?
         };
-
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO blobs (sha256, codec, raw_size, payload) VALUES (?1, ?2, ?3, ?4)",
             params![digest, codec.as_str(), raw.len() as i64, stored],
         )?;
+        tx.commit()?;
         Ok(digest)
     }
 
     pub fn get_blob(&self, digest: &str) -> Result<Option<Vec<u8>>, TraceFormatError> {
-        let row: Option<(String, Vec<u8>)> = self
+        let row: Option<(String, i64, Vec<u8>)> = self
             .conn
-            .query_row(
-                "SELECT codec, payload FROM blobs WHERE sha256 = ?1",
-                params![digest],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .prepare_cached("SELECT codec, raw_size, payload FROM blobs WHERE sha256 = ?1")?
+            .query_row(params![digest], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
-
-        let Some((codec_raw, payload)) = row else {
+        let Some((codec, raw_size, payload)) = row else {
             return Ok(None);
         };
-        let decoded = match BlobCodec::parse(&codec_raw)? {
-            BlobCodec::None => payload,
-            BlobCodec::Deflate => {
-                let mut decoder = ZlibDecoder::new(&payload[..]);
-                let mut out = Vec::new();
-                decoder.read_to_end(&mut out)?;
-                out
-            }
+        decode_verified_blob(digest, &codec, raw_size, payload, &mut |chunk, out| {
+            self.append_verified_chunk(chunk, out)
+        })
+        .map(Some)
+    }
+
+    /// Reads, decodes and verifies one chunk, appending its bytes to `out`.
+    fn append_verified_chunk(
+        &self,
+        digest: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, TraceFormatError> {
+        let row: Option<(String, i64, Vec<u8>)> = self
+            .conn
+            .prepare_cached("SELECT codec, raw_size, payload FROM chunks WHERE sha256 = ?1")?
+            .query_row(params![digest], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((codec, raw_size, payload)) = row else {
+            return Ok(false);
         };
-        let actual = sha256_hex(&decoded);
-        if actual != digest {
-            return Err(TraceFormatError::IntegrityMismatch {
-                expected: digest.to_owned(),
-                actual,
-            });
-        }
-        Ok(Some(decoded))
+        out.extend_from_slice(&decode_verified_leaf(digest, &codec, raw_size, payload)?);
+        Ok(true)
     }
 
     pub fn append_step(
@@ -420,11 +671,12 @@ impl TraceArchive {
     pub fn lookup_cassette(&self, cassette_key: &str) -> Result<Option<Value>, TraceFormatError> {
         let response_hash: Option<String> = self
             .conn
-            .query_row(
-                "SELECT response_hash FROM steps WHERE cassette_key = ?1 ORDER BY started_at_ms DESC LIMIT 1",
-                params![cassette_key],
-                |r| r.get(0),
-            )
+            .prepare_cached(
+                "SELECT response_hash FROM steps
+                 WHERE cassette_key = ?1 AND replayed_from_cassette = 0
+                 ORDER BY started_at_ms DESC LIMIT 1",
+            )?
+            .query_row(params![cassette_key], |r| r.get(0))
             .optional()?;
         let Some(hash) = response_hash else {
             return Ok(None);
@@ -552,16 +804,419 @@ impl TraceArchive {
             .map_err(TraceFormatError::from)
     }
 
-    pub fn verify_integrity(&self) -> Result<usize, TraceFormatError> {
-        let mut stmt = self.conn.prepare("SELECT sha256 FROM blobs")?;
-        let hashes: Vec<String> = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for hash in &hashes {
-            let _ = self.get_blob(hash)?;
+    /// Decodes every blob and checks its stored size and SHA-256 digest, then checks that every step's
+    /// request and response hash resolves to a stored blob. Returns the first failure found.
+    pub fn verify_integrity(&self) -> Result<IntegrityReport, TraceFormatError> {
+        let mut report = IntegrityReport::default();
+        // Every chunk on its own first, so a damaged chunk no blob references is still reported. Verified
+        // chunk bytes are kept (up to a memory budget) so reassembling the blobs that share them below
+        // costs a copy, not another inflate and hash per reference.
+        let mut verified_chunks: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut cached_bytes = 0_usize;
+        let mut cache_complete = true;
+        self.for_each_row_batch("chunks", |batch| {
+            let decoded = parallel_map(batch, |row| {
+                decode_verified_leaf(&row.digest, &row.codec, row.raw_size, row.payload.clone())
+            });
+            for (row, bytes) in batch.iter().zip(decoded) {
+                let bytes = bytes?;
+                report.chunks += 1;
+                if cached_bytes + bytes.len() <= VERIFY_CHUNK_CACHE_BYTES {
+                    cached_bytes += bytes.len();
+                    verified_chunks.insert(row.digest.clone(), bytes);
+                } else {
+                    cache_complete = false;
+                }
+            }
+            Ok(())
+        })?;
+
+        self.for_each_row_batch("blobs", |batch| {
+            // With every chunk cached, a digest missing from the cache is a chunk missing from the archive,
+            // so blobs verify in parallel without touching SQLite. Otherwise they fall back to reading the
+            // uncached chunks, which needs this thread's connection.
+            let decoded: Vec<Result<usize, TraceFormatError>> = if cache_complete {
+                parallel_map(batch, |row| {
+                    decode_verified_blob(
+                        &row.digest,
+                        &row.codec,
+                        row.raw_size,
+                        row.payload.clone(),
+                        &mut |chunk, out| {
+                            Ok(verified_chunks
+                                .get(chunk)
+                                .map(|bytes| out.extend_from_slice(bytes))
+                                .is_some())
+                        },
+                    )
+                    .map(|bytes| bytes.len())
+                })
+            } else {
+                batch
+                    .iter()
+                    .map(|row| {
+                        decode_verified_blob(
+                            &row.digest,
+                            &row.codec,
+                            row.raw_size,
+                            row.payload.clone(),
+                            &mut |chunk, out| match verified_chunks.get(chunk) {
+                                Some(bytes) => {
+                                    out.extend_from_slice(bytes);
+                                    Ok(true)
+                                }
+                                None => self.append_verified_chunk(chunk, out),
+                            },
+                        )
+                        .map(|bytes| bytes.len())
+                    })
+                    .collect()
+            };
+            for len in decoded {
+                report.blobs += 1;
+                report.raw_bytes += len? as u64;
+            }
+            Ok(())
+        })?;
+
+        let mut dangling = self.conn.prepare(
+            "SELECT refs.run_id, refs.step_index, refs.digest
+             FROM (SELECT run_id, step_index, request_hash AS digest FROM steps
+                   UNION ALL
+                   SELECT run_id, step_index, response_hash FROM steps) refs
+             LEFT JOIN blobs b ON b.sha256 = refs.digest
+             WHERE b.sha256 IS NULL
+             ORDER BY refs.run_id, refs.step_index
+             LIMIT 1",
+        )?;
+        if let Some((run_id, step_index, digest)) = dangling
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?
+        {
+            return Err(TraceFormatError::DanglingBlobReference {
+                run_id,
+                step_index,
+                digest,
+            });
         }
-        Ok(hashes.len())
+        report.step_references = self
+            .conn
+            .query_row("SELECT COUNT(*) * 2 FROM steps", [], |r| r.get::<_, i64>(0))?
+            as u64;
+        Ok(report)
     }
+
+    /// Streams every row of `blobs` or `chunks` in batches of bounded stored size, so verification can
+    /// decode a batch in parallel without holding the whole archive in memory.
+    fn for_each_row_batch(
+        &self,
+        table: &str,
+        mut visit: impl FnMut(&[StoredRow]) -> Result<(), TraceFormatError>,
+    ) -> Result<(), TraceFormatError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT sha256, codec, raw_size, payload FROM {table}"
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut batch = Vec::new();
+        let mut batch_bytes = 0;
+        while let Some(row) = rows.next()? {
+            let payload: Vec<u8> = row.get(3)?;
+            batch_bytes += payload.len();
+            batch.push(StoredRow {
+                digest: row.get(0)?,
+                codec: row.get(1)?,
+                raw_size: row.get(2)?,
+                payload,
+            });
+            if batch_bytes >= VERIFY_BATCH_BYTES || batch.len() >= VERIFY_BATCH_ROWS {
+                visit(&batch)?;
+                batch.clear();
+                batch_bytes = 0;
+            }
+        }
+        if !batch.is_empty() {
+            visit(&batch)?;
+        }
+        Ok(())
+    }
+
+    /// Number of stored payload blobs.
+    pub fn blob_count(&self) -> Result<u64, TraceFormatError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get::<_, i64>(0))? as u64)
+    }
+
+    /// Every run with its steps and their verified request/response payloads, in the JSON shape of
+    /// `TraceRun` from `@lumen-trace/core`.
+    pub fn export_runs(&self) -> Result<Vec<ExportedRun>, TraceFormatError> {
+        let summaries = self.summarize_runs()?;
+        let mut runs = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            let meta = summary.metadata;
+            let mut steps = Vec::new();
+            for step in self.list_steps(&meta.run_id)? {
+                let request = self.get_json_blob(&step.request_hash)?;
+                let response = self.get_json_blob(&step.response_hash)?;
+                steps.push(ExportedStep {
+                    step_index: step.step_index,
+                    kind: step.kind,
+                    name: step.name,
+                    model_or_server: step.model_or_server,
+                    cassette_key: step.cassette_key,
+                    started_at_ms: step.started_at_ms,
+                    duration_ms: step.duration_ms,
+                    ttft_ms: step.ttft_ms,
+                    input_tokens: step.input_tokens,
+                    output_tokens: step.output_tokens,
+                    cost_microdollars: step.cost_microdollars,
+                    replayed_from_cassette: step.replayed_from_cassette,
+                    request,
+                    response,
+                });
+            }
+            runs.push(ExportedRun {
+                run_id: meta.run_id,
+                agent_name: meta.agent_name,
+                created_at_ms: meta.created_at_ms,
+                parent_run_id: meta.parent_run_id,
+                fork_step_index: meta.fork_step_index,
+                steps,
+            });
+        }
+        Ok(runs)
+    }
+
+    fn get_json_blob(&self, digest: &str) -> Result<Value, TraceFormatError> {
+        let raw = self
+            .get_blob(digest)?
+            .ok_or_else(|| TraceFormatError::CorruptBlob {
+                digest: digest.to_owned(),
+                reason: "referenced by a step but not stored".to_owned(),
+            })?;
+        Ok(serde_json::from_slice(&raw)?)
+    }
+}
+
+/// Outcome of a successful [`TraceArchive::verify_integrity`] pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrityReport {
+    /// Blobs decoded and matched against their SHA-256 key and stored size.
+    pub blobs: u64,
+    /// Deduplicated chunks of large blobs, each matched against its own SHA-256 key.
+    pub chunks: u64,
+    /// Total decoded payload bytes hashed.
+    pub raw_bytes: u64,
+    /// Step request/response hashes confirmed to resolve to a stored blob.
+    pub step_references: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedStep {
+    pub step_index: u32,
+    pub kind: StepKind,
+    pub name: String,
+    pub model_or_server: String,
+    pub cassette_key: String,
+    pub started_at_ms: i64,
+    pub duration_ms: u32,
+    pub ttft_ms: Option<u32>,
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub cost_microdollars: u64,
+    pub replayed_from_cassette: bool,
+    pub request: Value,
+    pub response: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedRun {
+    pub run_id: String,
+    pub agent_name: String,
+    pub created_at_ms: i64,
+    pub parent_run_id: Option<String>,
+    pub fork_step_index: Option<u32>,
+    pub steps: Vec<ExportedStep>,
+}
+
+/// One row of `blobs` or `chunks` as stored.
+struct StoredRow {
+    digest: String,
+    codec: String,
+    raw_size: i64,
+    payload: Vec<u8>,
+}
+
+/// `items.iter().map(f).collect()`, spread over the machine's cores; results keep input order, so the
+/// first failure reported is the same one a sequential pass would report.
+fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut slots: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        done.push((i, f(item)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for handle in handles {
+            for (i, result) in handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            {
+                slots[i] = Some(result);
+            }
+        }
+    });
+    slots.into_iter().flatten().collect()
+}
+
+/// Appends the verified bytes of the chunk named by a digest to a buffer; `Ok(false)` if no such chunk.
+type ChunkResolver<'a> = dyn FnMut(&str, &mut Vec<u8>) -> Result<bool, TraceFormatError> + 'a;
+
+/// Decodes a stored blob and proves it is the payload its key names: the codec must be known, the
+/// payload must decode to exactly `raw_size` bytes with nothing left over, and those bytes must hash to
+/// `digest`. A chunked blob's manifest must list stored chunks, each of which passes the same checks
+/// against its own key (inside `resolve_chunk`) before the reassembled whole is checked against the blob's.
+///
+/// Any tamper of a `codec`, `raw_size`, key, manifest, or payload byte that changes what it decodes to
+/// fails one of these checks. The only payload bits outside them are the up-to-7 zero padding bits that
+/// end a deflate stream: inflate ignores them, so flipping one yields the identical, hash-verified bytes.
+fn decode_verified_blob(
+    digest: &str,
+    codec: &str,
+    raw_size: i64,
+    payload: Vec<u8>,
+    resolve_chunk: &mut ChunkResolver<'_>,
+) -> Result<Vec<u8>, TraceFormatError> {
+    let corrupt = |reason: String| TraceFormatError::CorruptBlob {
+        digest: digest.to_owned(),
+        reason,
+    };
+    let expected_len = expected_len(digest, raw_size)?;
+    let decoded = match BlobCodec::parse(codec)? {
+        BlobCodec::Chunked => {
+            if payload.is_empty() || !payload.len().is_multiple_of(32) {
+                return Err(corrupt(format!(
+                    "chunk manifest of {} bytes is not a list of SHA-256 digests",
+                    payload.len()
+                )));
+            }
+            let mut out =
+                Vec::with_capacity(usize::try_from(expected_len).unwrap_or(0).min(1 << 24));
+            for chunk_digest in payload.as_chunks::<32>().0.iter().map(|d| hex_encode(d)) {
+                match resolve_chunk(&chunk_digest, &mut out) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(corrupt(format!("chunk `{chunk_digest}` is missing"))),
+                    Err(err) if err.is_integrity_failure() => {
+                        return Err(corrupt(format!("chunk `{chunk_digest}`: {err}")));
+                    }
+                    Err(err) => return Err(err),
+                }
+                if out.len() as u64 > expected_len {
+                    return Err(corrupt(format!("chunks exceed raw_size {expected_len}")));
+                }
+            }
+            out
+        }
+        leaf => decode_leaf(digest, leaf, expected_len, payload)?,
+    };
+    check_decoded(digest, expected_len, &decoded)?;
+    Ok(decoded)
+}
+
+/// [`decode_verified_blob`] for a row that cannot reference chunks: a chunk, or a blob known to be a leaf.
+fn decode_verified_leaf(
+    digest: &str,
+    codec: &str,
+    raw_size: i64,
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, TraceFormatError> {
+    let expected_len = expected_len(digest, raw_size)?;
+    let decoded = match BlobCodec::parse(codec)? {
+        BlobCodec::Chunked => return Err(TraceFormatError::UnsupportedCodec(codec.to_owned())),
+        leaf => decode_leaf(digest, leaf, expected_len, payload)?,
+    };
+    check_decoded(digest, expected_len, &decoded)?;
+    Ok(decoded)
+}
+
+fn expected_len(digest: &str, raw_size: i64) -> Result<u64, TraceFormatError> {
+    u64::try_from(raw_size).map_err(|_| TraceFormatError::CorruptBlob {
+        digest: digest.to_owned(),
+        reason: format!("negative raw_size {raw_size}"),
+    })
+}
+
+fn decode_leaf(
+    digest: &str,
+    codec: BlobCodec,
+    expected_len: u64,
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, TraceFormatError> {
+    let corrupt = |reason: String| TraceFormatError::CorruptBlob {
+        digest: digest.to_owned(),
+        reason,
+    };
+    match codec {
+        BlobCodec::None => Ok(payload),
+        BlobCodec::Deflate => {
+            // Read one byte past `raw_size` so a payload that inflates larger is caught without
+            // inflating an unbounded amount.
+            let mut out =
+                Vec::with_capacity(usize::try_from(expected_len).unwrap_or(0).min(1 << 24));
+            let mut decoder = ZlibDecoder::new(&payload[..]);
+            (&mut decoder)
+                .take(expected_len.saturating_add(1))
+                .read_to_end(&mut out)
+                .map_err(|err| corrupt(format!("deflate stream does not decode: {err}")))?;
+            if out.len() as u64 == expected_len && decoder.total_in() != payload.len() as u64 {
+                return Err(corrupt(format!(
+                    "{} bytes follow the end of the deflate stream",
+                    payload.len() as u64 - decoder.total_in()
+                )));
+            }
+            Ok(out)
+        }
+        BlobCodec::Chunked => Err(TraceFormatError::UnsupportedCodec(
+            codec.as_str().to_owned(),
+        )),
+    }
+}
+
+fn check_decoded(digest: &str, expected_len: u64, decoded: &[u8]) -> Result<(), TraceFormatError> {
+    if decoded.len() as u64 != expected_len {
+        return Err(TraceFormatError::CorruptBlob {
+            digest: digest.to_owned(),
+            reason: format!(
+                "decoded {} bytes but raw_size is {expected_len}",
+                decoded.len()
+            ),
+        });
+    }
+    let actual = sha256_hex(decoded);
+    if actual != digest {
+        return Err(TraceFormatError::IntegrityMismatch {
+            expected: digest.to_owned(),
+            actual,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -578,6 +1233,474 @@ mod tests {
             compute_cassette_key(StepKind::LlmCompletion, "claude-sonnet-4-6", &a),
             compute_cassette_key(StepKind::LlmCompletion, "claude-sonnet-4-6", &b),
         );
+    }
+
+    #[derive(Deserialize)]
+    struct CanonicalCase {
+        name: String,
+        input: String,
+        canonical: String,
+        #[serde(rename = "cassetteKey")]
+        cassette_key: String,
+    }
+
+    /// The same golden file is asserted by `packages/core/test/canonical.test.ts`, so a payload parsed from
+    /// identical wire bytes canonicalizes identically in Rust and TypeScript.
+    #[test]
+    fn canonical_json_matches_the_shared_cross_runtime_golden_file() {
+        let cases: Vec<CanonicalCase> =
+            serde_json::from_str(include_str!("../../../fixtures/canonical-json.json"))
+                .expect("golden file");
+        assert!(cases.len() >= 10);
+        for case in cases {
+            let value: Value = serde_json::from_str(&case.input).expect(&case.name);
+            assert_eq!(canonical_json(&value), case.canonical, "{}", case.name);
+            assert_eq!(
+                compute_cassette_key(StepKind::LlmCompletion, "claude-sonnet-4-6", &value),
+                case.cassette_key,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    /// The oracle is ECMAScript's QuoteJSONString written out by hand, independent of serde_json.
+    #[test]
+    fn json_string_escaping_follows_ecmascript_quote_json_string() {
+        fn quote_json_string(s: &str) -> String {
+            let mut out = String::from('"');
+            for c in s.chars() {
+                match c {
+                    '\u{8}' => out.push_str("\\b"),
+                    '\t' => out.push_str("\\t"),
+                    '\n' => out.push_str("\\n"),
+                    '\u{c}' => out.push_str("\\f"),
+                    '\r' => out.push_str("\\r"),
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    c if u32::from(c) < 0x20 => {
+                        let _ = write!(out, "\\u{:04x}", u32::from(c));
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+        let mut samples: Vec<String> = (0_u8..=0x7F).map(|b| char::from(b).to_string()).collect();
+        samples.extend(
+            [
+                "",
+                "plain",
+                "é 안녕 🦀",
+                "\u{2028}\u{2029}\u{FEFF}",
+                "a\"b\\c\u{1}\u{1f}\u{7f}",
+            ]
+            .map(str::to_owned),
+        );
+        for sample in samples {
+            let mut ours = Vec::new();
+            write_json_string(&sample, &mut ours);
+            assert_eq!(
+                String::from_utf8(ours).expect("utf-8"),
+                quote_json_string(&sample),
+                "{sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn utf16_order_is_utf16_code_unit_order() {
+        let alphabet = [
+            "",
+            "a",
+            "Z",
+            "é",
+            "\u{7f}",
+            "\u{80}",
+            "\u{e000}",
+            "\u{fb33}",
+            "\u{ffff}",
+            "😀",
+            "\u{10000}",
+            "ab",
+        ];
+        for a in alphabet {
+            for b in alphabet {
+                for (x, y) in [
+                    (a.to_owned(), b.to_owned()),
+                    (format!("k{a}"), format!("k{b}x")),
+                ] {
+                    assert_eq!(
+                        utf16_order(&x, &y),
+                        x.encode_utf16().cmp(y.encode_utf16()),
+                        "{x:?} vs {y:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ecmascript_number_formatting_round_trips_every_shortest_digit_count() {
+        // Powers of ten and digit strings across every exponent the formatter branches on.
+        for exponent in -330..=310 {
+            for mantissa in ["1", "1.5", "9.999999999999999", "2.2250738585072014"] {
+                let Ok(value) = format!("{mantissa}e{exponent}").parse::<f64>() else {
+                    continue;
+                };
+                if !value.is_finite() || value == 0.0 {
+                    continue;
+                }
+                let mut out = String::new();
+                write_ecmascript_number(
+                    &serde_json::Number::from_f64(value).expect("finite"),
+                    &mut out,
+                );
+                assert_eq!(out.parse::<f64>().expect(&out), value, "{out}");
+                let plain = (1e-6..1e21).contains(&value);
+                assert_eq!(!out.contains('e'), plain, "{out}");
+            }
+        }
+    }
+
+    /// Flips every bit of every stored byte, one at a time, in every column of every `blobs` and `chunks`
+    /// row: a deflated blob, a raw blob, a chunked blob's manifest, and each of its chunks. Each flip must
+    /// fail verification with an integrity error, never an unrelated one. The sole exception is a flip of
+    /// the deflate padding bits in the byte before the Adler-32 trailer, which inflates to the identical
+    /// payload: those must verify and must still decode to the original bytes.
+    #[test]
+    fn verify_detects_every_single_bit_flip_in_every_blob_and_chunk_column() {
+        let mut archive = TraceArchive::open_in_memory().expect("open");
+        archive
+            .create_run(&RunMetadata {
+                run_id: "r".to_owned(),
+                agent_name: "a".to_owned(),
+                created_at_ms: 0,
+                parent_run_id: None,
+                fork_step_index: None,
+            })
+            .expect("run");
+        let large = (0..1_000).fold(String::new(), |mut out, i| {
+            let _ = writeln!(out, "line {i}: tool output");
+            out
+        });
+        for (step_index, request_json) in [
+            // A compressible payload (stored deflated), and one past the chunking threshold.
+            (0, json!({"system": "You are a careful agent. ".repeat(24)})),
+            (1, json!({"system": large})),
+        ] {
+            archive
+                .append_step(
+                    "r",
+                    &StepInput {
+                        step_index,
+                        kind: StepKind::LlmCompletion,
+                        name: "s".to_owned(),
+                        model_or_server: "m".to_owned(),
+                        started_at_ms: 0,
+                        duration_ms: 1,
+                        ttft_ms: None,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cost_microdollars: 0,
+                        replayed_from_cassette: false,
+                        request_json,
+                        // Short, so stored raw.
+                        response_json: json!({"ok": true}),
+                    },
+                )
+                .expect("step");
+        }
+        let clean = archive.verify_integrity().expect("clean archive verifies");
+        assert_eq!((clean.blobs, clean.step_references), (3, 4));
+        assert!(clean.chunks >= 3, "{clean:?}");
+
+        let mut rows: Vec<(&str, String, String, i64, Vec<u8>)> = Vec::new();
+        for table in ["blobs", "chunks"] {
+            let mut stmt = archive
+                .conn
+                .prepare(&format!(
+                    "SELECT sha256, codec, raw_size, payload FROM {table} ORDER BY codec, sha256"
+                ))
+                .expect("prepare");
+            let found: Vec<(String, String, i64, Vec<u8>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("rows");
+            rows.extend(found.into_iter().map(|(d, c, n, p)| (table, d, c, n, p)));
+        }
+        let codecs: std::collections::BTreeSet<_> =
+            rows.iter().map(|r| (r.0, r.2.as_str())).collect();
+        assert!(codecs.contains(&("blobs", "chunked")), "{codecs:?}");
+        assert!(codecs.contains(&("blobs", "deflate")), "{codecs:?}");
+        assert!(codecs.contains(&("blobs", "none")), "{codecs:?}");
+        assert!(codecs.contains(&("chunks", "deflate")), "{codecs:?}");
+        archive
+            .conn
+            .execute_batch("PRAGMA foreign_keys = OFF")
+            .expect("fk off");
+
+        let assert_detected = |archive: &TraceArchive, what: &str| match archive.verify_integrity()
+        {
+            Err(
+                TraceFormatError::IntegrityMismatch { .. }
+                | TraceFormatError::CorruptBlob { .. }
+                | TraceFormatError::UnsupportedCodec(_)
+                | TraceFormatError::DanglingBlobReference { .. },
+            ) => {}
+            other => panic!("{what}: tamper not detected: {other:?}"),
+        };
+        let set = |archive: &TraceArchive,
+                   table: &str,
+                   column: &str,
+                   value: &dyn rusqlite::ToSql,
+                   key: &str| {
+            archive
+                .conn
+                .execute(
+                    &format!("UPDATE {table} SET {column} = ?1 WHERE sha256 = ?2"),
+                    params![value, key],
+                )
+                .expect("update");
+        };
+        let originals: Vec<Vec<u8>> = rows
+            .iter()
+            .filter(|r| r.0 == "blobs")
+            .map(|r| archive.get_blob(&r.1).expect("decode").expect("stored"))
+            .collect();
+        let decodes_unchanged = |archive: &TraceArchive| {
+            rows.iter()
+                .filter(|r| r.0 == "blobs")
+                .zip(&originals)
+                .all(|(r, original)| {
+                    archive.get_blob(&r.1).ok().flatten().as_ref() == Some(original)
+                })
+        };
+
+        let mut flips = 0;
+        let mut content_neutral = Vec::new();
+        for (table, digest, codec, raw_size, payload) in &rows {
+            let what = format!("{table} {codec} {}", &digest[..8]);
+            for byte in 0..payload.len() {
+                for bit in 0..8 {
+                    let mut tampered = payload.clone();
+                    tampered[byte] ^= 1 << bit;
+                    set(&archive, table, "payload", &tampered, digest);
+                    if archive.verify_integrity().is_ok() {
+                        assert!(
+                            decodes_unchanged(&archive),
+                            "{what} byte {byte} bit {bit} changed data"
+                        );
+                        content_neutral.push((*table, codec.clone(), payload.len() - byte));
+                    } else {
+                        assert_detected(&archive, &format!("{what} payload byte {byte} bit {bit}"));
+                    }
+                    flips += 1;
+                }
+            }
+            let mut appended = payload.clone();
+            appended.extend_from_slice(b"\x00junk");
+            set(&archive, table, "payload", &appended, digest);
+            assert_detected(&archive, &format!("{what} payload with trailing bytes"));
+            set(&archive, table, "payload", payload, digest);
+
+            for bit in 0..63 {
+                set(
+                    &archive,
+                    table,
+                    "raw_size",
+                    &(raw_size ^ (1_i64 << bit)),
+                    digest,
+                );
+                assert_detected(&archive, &format!("{what} raw_size bit {bit}"));
+                flips += 1;
+            }
+            set(&archive, table, "raw_size", raw_size, digest);
+
+            for (byte, original) in codec.bytes().enumerate() {
+                for bit in 0..7 {
+                    let mut tampered = codec.clone().into_bytes();
+                    tampered[byte] = original ^ (1 << bit);
+                    let tampered = String::from_utf8(tampered).expect("ascii");
+                    set(&archive, table, "codec", &tampered, digest);
+                    assert_detected(&archive, &format!("{what} codec `{tampered}`"));
+                    flips += 1;
+                }
+            }
+            for other in ["none", "deflate", "chunked"]
+                .iter()
+                .filter(|c| *c != codec)
+            {
+                set(&archive, table, "codec", other, digest);
+                assert_detected(&archive, &format!("{what} codec swapped to {other}"));
+            }
+            set(&archive, table, "codec", codec, digest);
+
+            for byte in 0..digest.len() {
+                let replacement = if digest.as_bytes()[byte] == b'0' {
+                    "1"
+                } else {
+                    "0"
+                };
+                let mut tampered = digest.clone();
+                tampered.replace_range(byte..=byte, replacement);
+                set(&archive, table, "sha256", &tampered, digest);
+                assert_detected(&archive, &format!("{what} key char {byte}"));
+                set(&archive, table, "sha256", digest, &tampered);
+                flips += 1;
+            }
+            archive
+                .verify_integrity()
+                .expect("restored archive verifies");
+        }
+        let expected_flips: usize = rows
+            .iter()
+            .map(|(_, digest, codec, _, payload)| {
+                payload.len() * 8 + 63 + codec.len() * 7 + digest.len()
+            })
+            .sum();
+        assert_eq!(flips, expected_flips);
+        // Only deflate padding bits (in the byte just before the 4-byte Adler-32 trailer, counted from the
+        // end) may be content-neutral, at most 7 per deflated row.
+        let deflated_rows = rows.iter().filter(|r| r.2 == "deflate").count();
+        assert!(
+            content_neutral.len() <= 7 * deflated_rows,
+            "{content_neutral:?}"
+        );
+        assert!(
+            content_neutral
+                .iter()
+                .all(|(_, codec, from_end)| codec == "deflate" && *from_end == 5),
+            "{content_neutral:?}"
+        );
+
+        let (_, digest, ..) = rows.iter().find(|r| r.0 == "chunks").expect("a chunk");
+        archive
+            .conn
+            .execute("DELETE FROM chunks WHERE sha256 = ?1", params![digest])
+            .expect("delete chunk");
+        match archive.verify_integrity() {
+            Err(TraceFormatError::CorruptBlob { reason, .. }) => {
+                assert_eq!(reason, format!("chunk `{digest}` is missing"));
+            }
+            other => panic!("deleted chunk not detected: {other:?}"),
+        }
+
+        let (_, digest, ..) = rows
+            .iter()
+            .find(|r| r.0 == "blobs" && r.2 == "none")
+            .expect("raw blob");
+        archive
+            .conn
+            .execute("DELETE FROM blobs WHERE sha256 = ?1", params![digest])
+            .expect("delete blob");
+        archive
+            .conn
+            .execute_batch("DELETE FROM chunks")
+            .expect("drop chunks");
+        archive
+            .conn
+            .execute("DELETE FROM blobs WHERE codec = 'chunked'", [])
+            .expect("drop chunked blob");
+        match archive.verify_integrity() {
+            // Step 0's response (the raw blob) is the first reference, in (run, step) order, left dangling.
+            Err(TraceFormatError::DanglingBlobReference {
+                run_id,
+                step_index,
+                digest: missing,
+            }) => assert_eq!((run_id.as_str(), step_index, &missing), ("r", 0, digest)),
+            other => panic!("deleted blob not detected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deduplicates_chunks_shared_by_different_large_payloads() {
+        let mut archive = TraceArchive::open_in_memory().expect("open");
+        let context = (0..2_000).fold(String::new(), |mut out, i| {
+            let _ = writeln!(out, "rule {i}: be precise");
+            out
+        });
+        let first = format!("{{\"history\":[],\"system\":{context:?}}}");
+        let second = format!("{{\"history\":[\"one more turn\"],\"system\":{context:?}}}");
+        let a = archive.put_blob(first.as_bytes()).expect("first");
+        let chunks_after_first: i64 = archive
+            .conn
+            .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+            .expect("count");
+        let b = archive.put_blob(second.as_bytes()).expect("second");
+        let chunks_after_second: i64 = archive
+            .conn
+            .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+            .expect("count");
+        assert!(chunks_after_first >= 8, "{chunks_after_first}");
+        // Only the chunks around the insertion point are new.
+        assert!(
+            chunks_after_second - chunks_after_first <= 2,
+            "{chunks_after_second}"
+        );
+        assert_eq!(archive.get_blob(&a).expect("a"), Some(first.into_bytes()));
+        assert_eq!(archive.get_blob(&b).expect("b"), Some(second.into_bytes()));
+    }
+
+    #[test]
+    fn opening_upgrades_v1_archives_and_refuses_newer_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("v1.trace");
+        {
+            let conn = Connection::open(&path).expect("raw");
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('schema_version', '1');",
+            )
+            .expect("v1 meta");
+        }
+        let archive = TraceArchive::open(&path).expect("v1 opens");
+        let version: String = archive
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("version");
+        assert_eq!(version, TRACE_SCHEMA_VERSION.to_string());
+        drop(archive);
+
+        Connection::open(&path)
+            .expect("raw")
+            .execute(
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+                [],
+            )
+            .expect("bump");
+        assert!(matches!(
+            TraceArchive::open(&path),
+            Err(TraceFormatError::UnsupportedSchemaVersion(v)) if v == "99"
+        ));
+    }
+
+    #[test]
+    fn get_blob_refuses_payloads_that_decode_past_raw_size() {
+        let mut archive = TraceArchive::open_in_memory().expect("open");
+        for (len, expected) in [
+            (8 * 1024, "decoded 17 bytes but raw_size is 16"),
+            (64 * 1024, "chunks exceed raw_size 16"),
+        ] {
+            let digest = archive.put_blob(&vec![b'a'; len]).expect("put");
+            archive
+                .conn
+                .execute(
+                    "UPDATE blobs SET raw_size = 16 WHERE sha256 = ?1",
+                    params![digest],
+                )
+                .expect("shrink raw_size");
+            match archive.get_blob(&digest) {
+                Err(TraceFormatError::CorruptBlob { reason, .. }) => assert_eq!(reason, expected),
+                other => panic!("{len}: oversized decode not refused: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -655,7 +1778,26 @@ mod tests {
         assert!(forked_steps[0].replayed_from_cassette);
         assert_eq!(forked_steps[0].cost_microdollars, 0);
 
-        let verified_blobs = archive.verify_integrity().expect("verify blobs");
-        assert_eq!(verified_blobs, 4);
+        let report = archive.verify_integrity().expect("verify blobs");
+        assert_eq!(report.blobs, 4);
+        assert_eq!(report.step_references, 6);
+
+        let exported = archive.export_runs().expect("export");
+        assert_eq!(
+            exported
+                .iter()
+                .map(|r| (r.run_id.as_str(), r.steps.len()))
+                .collect::<Vec<_>>(),
+            [("run-root", 2), ("run-fork-1", 1)]
+        );
+        assert_eq!(
+            exported[1].steps[0].request,
+            json!({"prompt": large_payload})
+        );
+        assert_eq!(exported[1].parent_run_id.as_deref(), Some("run-root"));
+        let wire = serde_json::to_value(&exported[1]).expect("serialize");
+        assert_eq!(wire["forkStepIndex"], 1);
+        assert_eq!(wire["steps"][0]["modelOrServer"], "gpt-5.4");
+        assert_eq!(wire["steps"][0]["replayedFromCassette"], true);
     }
 }

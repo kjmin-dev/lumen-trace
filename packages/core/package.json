@@ -20,6 +20,7 @@
     "typecheck": "tsrs --noEmit"
   },
   "devDependencies": {
+    "@types/node": "catalog:",
     "tsrs": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"

@@ -2,8 +2,22 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use lumen_trace_format::{RunMetadata, StepInput, StepKind, TraceArchive, TraceFormatError};
+use lumen_trace_format::{
+    ExportedRun, RunMetadata, StepInput, StepKind, TraceArchive, TraceFormatError,
+};
+use serde::Serialize;
 use serde_json::json;
+
+/// Identifies a console bundle; `parseTraceBundle` in `@lumen-trace/core` checks both fields.
+const BUNDLE_FORMAT: &str = "lumen-trace.bundle";
+const BUNDLE_VERSION: u32 = 1;
+
+#[derive(Serialize)]
+struct TraceBundle {
+    format: &'static str,
+    version: u32,
+    runs: Vec<ExportedRun>,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -35,6 +49,14 @@ enum Command {
     Verify {
         /// Path to the `.trace` archive.
         archive: PathBuf,
+    },
+    /// Export every run with verified request/response payloads as a JSON bundle for the Flight Deck console.
+    Export {
+        /// Path to the `.trace` archive.
+        archive: PathBuf,
+        /// Destination JSON file; prints to stdout when omitted.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
     },
     /// Create a cassette-replayed fork branch inside an archive starting at `from_step`.
     Fork {
@@ -104,11 +126,36 @@ fn run(cli: Cli) -> Result<(), TraceFormatError> {
         }
         Command::Verify { archive } => {
             let store = TraceArchive::open(&archive)?;
-            let count = store.verify_integrity()?;
+            let report = store.verify_integrity()?;
             println!(
-                "Verified {count} content-addressed blobs in {}",
+                "Verified {} content-addressed blobs ({} bytes) and {} step references in {}",
+                report.blobs,
+                report.raw_bytes,
+                report.step_references,
                 archive.display()
             );
+            Ok(())
+        }
+        Command::Export { archive, output } => {
+            let store = TraceArchive::open(&archive)?;
+            let bundle = TraceBundle {
+                format: BUNDLE_FORMAT,
+                version: BUNDLE_VERSION,
+                runs: store.export_runs()?,
+            };
+            let json = serde_json::to_string_pretty(&bundle)?;
+            match output {
+                Some(path) => {
+                    std::fs::write(&path, json + "\n")?;
+                    eprintln!(
+                        "Exported {} runs from {} to {}",
+                        bundle.runs.len(),
+                        archive.display(),
+                        path.display()
+                    );
+                }
+                None => println!("{json}"),
+            }
             Ok(())
         }
         Command::Fork {
@@ -212,6 +259,6 @@ mod tests {
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].step_count, 3);
         assert_eq!(summaries[1].cassette_hits, 2);
-        assert_eq!(store.verify_integrity().expect("verify"), 6);
+        assert_eq!(store.verify_integrity().expect("verify").blobs, 6);
     }
 }

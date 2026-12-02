@@ -11,13 +11,14 @@ publish = false
 
 [workspace.dependencies]
 lumen-trace-format = { path = "crates/lumen-trace-format" }
+lumen-trace-proxy = { path = "crates/lumen-trace-proxy" }
 
 clap = { version = "4.6.7", features = ["derive"] }
-flate2 = "1.1.11"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 rusqlite = { version = "0.38.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.10.9"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 
@@ -55,3 +56,11 @@ cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
+
+# Exhaustive chunk-boundary and tamper tests run millions of JSON parses, inflates and SHA-256 rounds.
+# Generic serde/flate2 code is monomorphized into workspace crates, so test builds need optimization too.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.test]
+opt-level = 1

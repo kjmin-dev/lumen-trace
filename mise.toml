@@ -51,6 +51,15 @@ run = [
   "cargo test --workspace",
 ]
 
+[tasks.gates]
+description = "Run the timing and size gates in docs/design.md (release build; targets are for Apple M-series)"
+depends = ["install"]
+run = [
+  "cargo run --release -p lumen-trace-gates -- --bundle target/gates/session-50.json --json target/gates/rust.json",
+  "pnpm --filter @lumen-trace/core run build",
+  "node scripts/gate-prefix-replay.mjs target/gates/session-50.json",
+]
+
 [tasks.check]
 description = "Run every check enforced in CI"
 depends = ["check:docs", "check:workflows", "check:js", "check:rust"]

@@ -6,7 +6,15 @@ export {
   type TraceChartSeries,
 } from './adapters.js';
 export {
+  parseTraceBundle,
+  TRACE_BUNDLE_FORMAT,
+  TRACE_BUNDLE_VERSION,
+  type TraceBundle,
+  TraceBundleError,
+} from './bundle.js';
+export {
   canonicalizeJson,
+  canonicallyEqual,
   computeClientCassetteKey,
   ForkSession,
   type ForkSessionOptions,
