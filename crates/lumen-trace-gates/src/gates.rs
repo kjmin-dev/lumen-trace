@@ -5,11 +5,10 @@ use std::time::{Duration, Instant};
 use lumen_trace_format::{
     RunMetadata, StepInput, TraceArchive, TraceFormatError, compute_cassette_key,
 };
-use lumen_trace_proxy::SseStreamTap;
 use serde::Serialize;
 
 use crate::stats::{Summary, ms};
-use crate::workload::{self, Rng};
+use crate::workload;
 
 /// One gate's verdict, as printed and as written to `--json`.
 #[derive(Debug, Clone, Serialize)]
@@ -25,7 +24,7 @@ pub struct GateResult {
 }
 
 impl GateResult {
-    fn new(
+    pub(crate) fn new(
         gate: &'static str,
         workload: String,
         statistic: &'static str,
@@ -75,46 +74,6 @@ fn archive_disk_bytes(path: &Path) -> u64 {
             std::fs::metadata(name).ok().map(|m| m.len())
         })
         .sum()
-}
-
-/// Gate: proxy pass-through overhead. The proxy does not exist yet (milestone 2); what this measures is
-/// the part of its per-read cost that does: `SseStreamTap::push_chunk` on each read before forwarding.
-pub fn sse_tap_overhead(rounds: usize) -> GateResult {
-    let mut rng = Rng::new(0x55E0);
-    let sizes: Vec<usize> = (0..1_000).map(|_| rng.range(64, 4_096)).collect();
-    let reads = workload::sse_reads(&sizes, 0x55E1);
-    let mut samples = Vec::with_capacity(rounds * reads.len());
-    let mut tokens = 0;
-    for round in 0..=rounds {
-        let mut tap = SseStreamTap::new(0);
-        for (i, read) in reads.iter().enumerate() {
-            let start = Instant::now();
-            tap.push_chunk(black_box(read), i as i64)
-                .expect("valid stream");
-            let elapsed = start.elapsed();
-            if round > 0 {
-                samples.push(elapsed);
-            }
-        }
-        tokens = black_box(tap.finish(reads.len() as i64)).frames.len();
-    }
-    let s = Summary::of(&mut samples);
-    GateResult::new(
-        "Proxy pass-through overhead (SSE tap share)",
-        format!(
-            "1,000 reads of 64 B-4 KB ({:.2} MB, {tokens} tokens), {rounds} rounds",
-            sizes.iter().sum::<usize>() as f64 / 1e6
-        ),
-        "p99 ms per read",
-        ms(s.p99),
-        0.4,
-        format!(
-            "p50 {:.4} ms, max {:.4} ms over {} reads",
-            ms(s.p50),
-            ms(s.max),
-            s.samples
-        ),
-    )
 }
 
 /// Gate: cassette prefix replay, archive side. Forks a recorded 50-step run at step 49 inside an on-disk
@@ -335,13 +294,5 @@ mod tests {
             .as_array()
             .expect("messages");
         assert_eq!(last.len(), 1 + 2 * 29);
-    }
-
-    #[test]
-    fn sse_reads_have_the_requested_sizes() {
-        let sizes = [64, 4_096, 1, 777];
-        let reads = workload::sse_reads(&sizes, 1);
-        assert_eq!(reads.iter().map(Vec::len).collect::<Vec<_>>(), sizes);
-        assert!(reads[0].starts_with(b"data: {"));
     }
 }

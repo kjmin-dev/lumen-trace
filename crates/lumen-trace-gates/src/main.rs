@@ -2,11 +2,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use lumen_trace_gates::gates::{self, GateResult};
+use lumen_trace_gates::loopback;
 
 const USAGE: &str = "usage: lumen-trace-gates [--rounds N] [--json PATH] [--bundle PATH]
 
 Runs the measurement gates in docs/design.md section 6 and exits 1 if any misses its target.
-  --rounds N      timed repetitions per gate after one warm-up (default 200; verify uses N/20, min 5)
+  --rounds N      timed repetitions per gate after one warm-up (default 200; verify uses N/20, min 5;
+                  pass-through streams N/20 completions each way)
   --json PATH     also write the results as JSON
   --bundle PATH   also write the 50-step prefix-replay session as an export bundle for the
                   TypeScript ForkSession gate";
@@ -54,9 +56,10 @@ fn run(
     let dir = tempfile::tempdir()?;
     let mut results: Vec<GateResult> = Vec::new();
 
-    let (result, took) = gates::timed(|| gates::sse_tap_overhead(rounds.div_ceil(4)));
-    eprintln!("ran SSE tap gate in {took:.1?}");
-    results.push(result);
+    let (result, took) =
+        gates::timed(|| loopback::proxy_pass_through(dir.path(), rounds.div_ceil(20)));
+    eprintln!("ran proxy pass-through gate in {took:.1?}");
+    results.push(result?);
 
     let (replay, took) = gates::timed(|| gates::archive_prefix_replay(dir.path(), rounds));
     eprintln!("ran prefix replay gates in {took:.1?}");

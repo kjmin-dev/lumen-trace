@@ -2,5 +2,6 @@
 //! lumen-trace-gates` runs every gate and exits non-zero when one misses its target.
 
 pub mod gates;
+pub mod loopback;
 pub mod stats;
 pub mod workload;

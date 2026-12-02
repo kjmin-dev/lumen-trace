@@ -12,7 +12,8 @@ workspace = true
 
 [dependencies]
 lumen-trace-format.workspace = true
-lumen-trace-proxy.workspace = true
+lumen-trace-recorder.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
