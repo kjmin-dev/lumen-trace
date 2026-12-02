@@ -55,3 +55,11 @@ cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
+
+# Exhaustive chunk-boundary and tamper tests run millions of JSON parses, inflates and SHA-256 rounds.
+# Generic serde/flate2 code is monomorphized into workspace crates, so test builds need optimization too.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.test]
+opt-level = 1
