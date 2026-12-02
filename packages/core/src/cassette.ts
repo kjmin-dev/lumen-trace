@@ -68,8 +68,10 @@ export interface ForkSessionOptions {
 }
 
 /**
- * Replays steps `0..forkStepIndex - 1` deterministically from the parent run's cassette,
- * verifying request canonical equivalence, then switches to `liveExecutor` from `forkStepIndex` onward.
+ * Replays steps `0..forkStepIndex - 1` deterministically from the parent run's cassette, verifying that
+ * each request is canonically equivalent (same kind, target and canonical JSON) to the recorded one, then
+ * switches to `liveExecutor` from `forkStepIndex` onward. Works for runs recorded by `ForkSession` and for
+ * runs exported from a `.trace` archive alike.
  */
 export class ForkSession {
   private readonly parentRun: TraceRun;
@@ -97,8 +99,15 @@ export class ForkSession {
       if (!recorded) {
         throw new ReplayDivergenceError(index, '<missing-parent-step>', key);
       }
-      if (recorded.cassetteKey !== key) {
-        throw new ReplayDivergenceError(index, recorded.cassetteKey, key);
+      // Recompute from the recorded request instead of trusting `recorded.cassetteKey`: runs exported
+      // from a `.trace` archive carry SHA-256 keys, which a synchronous client key can never equal.
+      const expectedKey = computeClientCassetteKey(
+        recorded.kind,
+        recorded.modelOrServer,
+        recorded.request,
+      );
+      if (expectedKey !== key) {
+        throw new ReplayDivergenceError(index, expectedKey, key);
       }
       const replayed: TraceStep = {
         ...recorded,
