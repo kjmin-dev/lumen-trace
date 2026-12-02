@@ -19,12 +19,20 @@ pub enum TraceFormatError {
     Sqlite(#[from] rusqlite::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("compression io error: {0}")]
+    #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
     #[error("unsupported compression codec `{0}`")]
     UnsupportedCodec(String),
     #[error("blob integrity mismatch for `{expected}` (computed `{actual}`)")]
     IntegrityMismatch { expected: String, actual: String },
+    #[error("blob `{digest}` is corrupt: {reason}")]
+    CorruptBlob { digest: String, reason: String },
+    #[error("step {step_index} of run `{run_id}` references missing blob `{digest}`")]
+    DanglingBlobReference {
+        run_id: String,
+        step_index: u32,
+        digest: String,
+    },
     #[error("run `{0}` does not exist")]
     MissingRun(String),
 }
@@ -142,8 +150,7 @@ pub struct RunSummary {
 
 /// Computes a deterministic SHA-256 hex digest over canonicalized JSON (recursively sorted object keys).
 pub fn compute_cassette_key(kind: StepKind, target: &str, canonical_request: &Value) -> String {
-    let mut canonical = String::new();
-    write_canonical_json(canonical_request, &mut canonical);
+    let canonical = canonical_json(canonical_request);
     let mut hasher = Sha256::new();
     hasher.update(kind.as_str().as_bytes());
     hasher.update(b":");
@@ -171,7 +178,7 @@ fn write_canonical_json(value: &Value, out: &mut String) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::Number(n) => write_ecmascript_number(n, out),
         Value::String(s) => {
             if let Ok(encoded) = serde_json::to_string(s) {
                 out.push_str(&encoded);
@@ -188,8 +195,10 @@ fn write_canonical_json(value: &Value, out: &mut String) {
             out.push(']');
         }
         Value::Object(map) => {
+            // UTF-16 code unit order, as JavaScript's default sort and RFC 8785 require. It differs from
+            // UTF-8 byte order once keys mix supplementary-plane characters with U+E000..U+FFFF.
             let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort_unstable();
+            keys.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
             out.push('{');
             for (idx, key) in keys.iter().enumerate() {
                 if idx > 0 {
@@ -206,6 +215,55 @@ fn write_canonical_json(value: &Value, out: &mut String) {
             out.push('}');
         }
     }
+}
+
+/// Writes `n` exactly as ECMAScript `Number.prototype.toString` (and so `JSON.stringify`) would after
+/// `JSON.parse`: every JSON number is an IEEE-754 double, printed with the shortest round-trip digits,
+/// plain notation for `1e-7 <= |x| < 1e21`, and exponent notation otherwise (RFC 8785 section 3.2.2.3).
+fn write_ecmascript_number(n: &serde_json::Number, out: &mut String) {
+    let value = n.as_f64().unwrap_or(0.0);
+    if value == 0.0 || !value.is_finite() {
+        out.push('0');
+        return;
+    }
+    if value < 0.0 {
+        out.push('-');
+    }
+    // Rust's `{:e}` prints the shortest digits that round-trip, e.g. `1.2345e3`, `5e-324`.
+    let scientific = format!("{:e}", value.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let k = digits.len() as i32;
+    let n = exponent.parse::<i32>().unwrap_or(0) + 1;
+    if k <= n && n <= 21 {
+        out.push_str(&digits);
+        out.extend(std::iter::repeat_n('0', (n - k) as usize));
+    } else if 0 < n && n <= 21 {
+        out.push_str(&digits[..n as usize]);
+        out.push('.');
+        out.push_str(&digits[n as usize..]);
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.");
+        out.extend(std::iter::repeat_n('0', (-n) as usize));
+        out.push_str(&digits);
+    } else {
+        out.push_str(&digits[..1]);
+        if k > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        let exponent = n - 1;
+        let sign = if exponent < 0 { '-' } else { '+' };
+        let _ = write!(out, "e{sign}{}", exponent.abs());
+    }
+}
+
+/// Canonical JSON text used for cassette keys: recursively sorted keys, no whitespace, ECMAScript numbers.
+/// Identical to `canonicalizeJson` in `@lumen-trace/core` for every input both runtimes can parse.
+pub fn canonical_json(value: &Value) -> String {
+    let mut out = String::new();
+    write_canonical_json(value, &mut out);
+    out
 }
 
 pub struct TraceArchive {
@@ -331,35 +389,15 @@ impl TraceArchive {
     }
 
     pub fn get_blob(&self, digest: &str) -> Result<Option<Vec<u8>>, TraceFormatError> {
-        let row: Option<(String, Vec<u8>)> = self
+        let row: Option<(String, i64, Vec<u8>)> = self
             .conn
-            .query_row(
-                "SELECT codec, payload FROM blobs WHERE sha256 = ?1",
-                params![digest],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .prepare_cached("SELECT codec, raw_size, payload FROM blobs WHERE sha256 = ?1")?
+            .query_row(params![digest], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
-
-        let Some((codec_raw, payload)) = row else {
+        let Some((codec, raw_size, payload)) = row else {
             return Ok(None);
         };
-        let decoded = match BlobCodec::parse(&codec_raw)? {
-            BlobCodec::None => payload,
-            BlobCodec::Deflate => {
-                let mut decoder = ZlibDecoder::new(&payload[..]);
-                let mut out = Vec::new();
-                decoder.read_to_end(&mut out)?;
-                out
-            }
-        };
-        let actual = sha256_hex(&decoded);
-        if actual != digest {
-            return Err(TraceFormatError::IntegrityMismatch {
-                expected: digest.to_owned(),
-                actual,
-            });
-        }
-        Ok(Some(decoded))
+        decode_verified_blob(digest, &codec, raw_size, payload).map(Some)
     }
 
     pub fn append_step(
@@ -552,16 +590,195 @@ impl TraceArchive {
             .map_err(TraceFormatError::from)
     }
 
-    pub fn verify_integrity(&self) -> Result<usize, TraceFormatError> {
-        let mut stmt = self.conn.prepare("SELECT sha256 FROM blobs")?;
-        let hashes: Vec<String> = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for hash in &hashes {
-            let _ = self.get_blob(hash)?;
+    /// Decodes every blob and checks its stored size and SHA-256 digest, then checks that every step's
+    /// request and response hash resolves to a stored blob. Returns the first failure found.
+    pub fn verify_integrity(&self) -> Result<IntegrityReport, TraceFormatError> {
+        let mut report = IntegrityReport::default();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT sha256, codec, raw_size, payload FROM blobs")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let digest: String = row.get(0)?;
+            let codec: String = row.get(1)?;
+            let raw_size: i64 = row.get(2)?;
+            let payload: Vec<u8> = row.get(3)?;
+            let decoded = decode_verified_blob(&digest, &codec, raw_size, payload)?;
+            report.blobs += 1;
+            report.raw_bytes += decoded.len() as u64;
         }
-        Ok(hashes.len())
+
+        let mut dangling = self.conn.prepare(
+            "SELECT refs.run_id, refs.step_index, refs.digest
+             FROM (SELECT run_id, step_index, request_hash AS digest FROM steps
+                   UNION ALL
+                   SELECT run_id, step_index, response_hash FROM steps) refs
+             LEFT JOIN blobs b ON b.sha256 = refs.digest
+             WHERE b.sha256 IS NULL
+             ORDER BY refs.run_id, refs.step_index
+             LIMIT 1",
+        )?;
+        if let Some((run_id, step_index, digest)) = dangling
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?
+        {
+            return Err(TraceFormatError::DanglingBlobReference {
+                run_id,
+                step_index,
+                digest,
+            });
+        }
+        report.step_references = self
+            .conn
+            .query_row("SELECT COUNT(*) * 2 FROM steps", [], |r| r.get::<_, i64>(0))?
+            as u64;
+        Ok(report)
     }
+
+    /// Every run with its steps and their verified request/response payloads, in the JSON shape of
+    /// `TraceRun` from `@lumen-trace/core`.
+    pub fn export_runs(&self) -> Result<Vec<ExportedRun>, TraceFormatError> {
+        let summaries = self.summarize_runs()?;
+        let mut runs = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            let meta = summary.metadata;
+            let mut steps = Vec::new();
+            for step in self.list_steps(&meta.run_id)? {
+                let request = self.get_json_blob(&step.request_hash)?;
+                let response = self.get_json_blob(&step.response_hash)?;
+                steps.push(ExportedStep {
+                    step_index: step.step_index,
+                    kind: step.kind,
+                    name: step.name,
+                    model_or_server: step.model_or_server,
+                    cassette_key: step.cassette_key,
+                    started_at_ms: step.started_at_ms,
+                    duration_ms: step.duration_ms,
+                    ttft_ms: step.ttft_ms,
+                    input_tokens: step.input_tokens,
+                    output_tokens: step.output_tokens,
+                    cost_microdollars: step.cost_microdollars,
+                    replayed_from_cassette: step.replayed_from_cassette,
+                    request,
+                    response,
+                });
+            }
+            runs.push(ExportedRun {
+                run_id: meta.run_id,
+                agent_name: meta.agent_name,
+                created_at_ms: meta.created_at_ms,
+                parent_run_id: meta.parent_run_id,
+                fork_step_index: meta.fork_step_index,
+                steps,
+            });
+        }
+        Ok(runs)
+    }
+
+    fn get_json_blob(&self, digest: &str) -> Result<Value, TraceFormatError> {
+        let raw = self
+            .get_blob(digest)?
+            .ok_or_else(|| TraceFormatError::CorruptBlob {
+                digest: digest.to_owned(),
+                reason: "referenced by a step but not stored".to_owned(),
+            })?;
+        Ok(serde_json::from_slice(&raw)?)
+    }
+}
+
+/// Outcome of a successful [`TraceArchive::verify_integrity`] pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrityReport {
+    /// Blobs decoded and matched against their SHA-256 key and stored size.
+    pub blobs: u64,
+    /// Total decoded payload bytes hashed.
+    pub raw_bytes: u64,
+    /// Step request/response hashes confirmed to resolve to a stored blob.
+    pub step_references: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedStep {
+    pub step_index: u32,
+    pub kind: StepKind,
+    pub name: String,
+    pub model_or_server: String,
+    pub cassette_key: String,
+    pub started_at_ms: i64,
+    pub duration_ms: u32,
+    pub ttft_ms: Option<u32>,
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub cost_microdollars: u64,
+    pub replayed_from_cassette: bool,
+    pub request: Value,
+    pub response: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedRun {
+    pub run_id: String,
+    pub agent_name: String,
+    pub created_at_ms: i64,
+    pub parent_run_id: Option<String>,
+    pub fork_step_index: Option<u32>,
+    pub steps: Vec<ExportedStep>,
+}
+
+/// Decodes a stored blob and proves it is the payload its key names: the codec must be known, the
+/// payload must inflate to exactly `raw_size` bytes with nothing left over, and those bytes must hash to
+/// `digest`. Any tamper of `codec`, `raw_size`, the key, or a payload byte that changes what it decodes to
+/// fails one of these checks. The only payload bits outside them are the up-to-7 zero padding bits that end
+/// a deflate stream: inflate ignores them, so flipping one yields the identical, hash-verified payload.
+fn decode_verified_blob(
+    digest: &str,
+    codec: &str,
+    raw_size: i64,
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, TraceFormatError> {
+    let corrupt = |reason: String| TraceFormatError::CorruptBlob {
+        digest: digest.to_owned(),
+        reason,
+    };
+    let expected_len =
+        u64::try_from(raw_size).map_err(|_| corrupt(format!("negative raw_size {raw_size}")))?;
+    let decoded = match BlobCodec::parse(codec)? {
+        BlobCodec::None => payload,
+        BlobCodec::Deflate => {
+            // Read one byte past `raw_size` so a payload that inflates larger is caught without
+            // inflating an unbounded amount.
+            let mut out =
+                Vec::with_capacity(usize::try_from(expected_len).unwrap_or(0).min(1 << 24));
+            let mut decoder = ZlibDecoder::new(&payload[..]);
+            (&mut decoder)
+                .take(expected_len.saturating_add(1))
+                .read_to_end(&mut out)
+                .map_err(|err| corrupt(format!("deflate stream does not decode: {err}")))?;
+            if out.len() as u64 == expected_len && decoder.total_in() != payload.len() as u64 {
+                return Err(corrupt(format!(
+                    "{} bytes follow the end of the deflate stream",
+                    payload.len() as u64 - decoder.total_in()
+                )));
+            }
+            out
+        }
+    };
+    if decoded.len() as u64 != expected_len {
+        return Err(corrupt(format!(
+            "decoded {} bytes but raw_size is {expected_len}",
+            decoded.len()
+        )));
+    }
+    let actual = sha256_hex(&decoded);
+    if actual != digest {
+        return Err(TraceFormatError::IntegrityMismatch {
+            expected: digest.to_owned(),
+            actual,
+        });
+    }
+    Ok(decoded)
 }
 
 #[cfg(test)]
@@ -578,6 +795,307 @@ mod tests {
             compute_cassette_key(StepKind::LlmCompletion, "claude-sonnet-4-6", &a),
             compute_cassette_key(StepKind::LlmCompletion, "claude-sonnet-4-6", &b),
         );
+    }
+
+    #[derive(Deserialize)]
+    struct CanonicalCase {
+        name: String,
+        input: String,
+        canonical: String,
+        #[serde(rename = "cassetteKey")]
+        cassette_key: String,
+    }
+
+    /// The same golden file is asserted by `packages/core/test/canonical.test.ts`, so a payload parsed from
+    /// identical wire bytes canonicalizes identically in Rust and TypeScript.
+    #[test]
+    fn canonical_json_matches_the_shared_cross_runtime_golden_file() {
+        let cases: Vec<CanonicalCase> =
+            serde_json::from_str(include_str!("../../../fixtures/canonical-json.json"))
+                .expect("golden file");
+        assert!(cases.len() >= 10);
+        for case in cases {
+            let value: Value = serde_json::from_str(&case.input).expect(&case.name);
+            assert_eq!(canonical_json(&value), case.canonical, "{}", case.name);
+            assert_eq!(
+                compute_cassette_key(StepKind::LlmCompletion, "claude-sonnet-4-6", &value),
+                case.cassette_key,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn ecmascript_number_formatting_round_trips_every_shortest_digit_count() {
+        // Powers of ten and digit strings across every exponent the formatter branches on.
+        for exponent in -330..=310 {
+            for mantissa in ["1", "1.5", "9.999999999999999", "2.2250738585072014"] {
+                let Ok(value) = format!("{mantissa}e{exponent}").parse::<f64>() else {
+                    continue;
+                };
+                if !value.is_finite() || value == 0.0 {
+                    continue;
+                }
+                let mut out = String::new();
+                write_ecmascript_number(
+                    &serde_json::Number::from_f64(value).expect("finite"),
+                    &mut out,
+                );
+                assert_eq!(out.parse::<f64>().expect(&out), value, "{out}");
+                let plain = (1e-6..1e21).contains(&value);
+                assert_eq!(!out.contains('e'), plain, "{out}");
+            }
+        }
+    }
+
+    /// Flips every bit of every stored byte, one at a time, in every column a blob row has. Each flip must
+    /// fail verification with an integrity error, never an unrelated one. The sole exception is a flip of
+    /// the deflate padding bits in the byte before the Adler-32 trailer, which inflates to the identical
+    /// payload: those must verify and must still decode to the original bytes.
+    #[test]
+    fn verify_detects_every_single_bit_flip_in_every_blob_column() {
+        let mut archive = TraceArchive::open_in_memory().expect("open");
+        archive
+            .create_run(&RunMetadata {
+                run_id: "r".to_owned(),
+                agent_name: "a".to_owned(),
+                created_at_ms: 0,
+                parent_run_id: None,
+                fork_step_index: None,
+            })
+            .expect("run");
+        archive
+            .append_step(
+                "r",
+                &StepInput {
+                    step_index: 0,
+                    kind: StepKind::LlmCompletion,
+                    name: "s".to_owned(),
+                    model_or_server: "m".to_owned(),
+                    started_at_ms: 0,
+                    duration_ms: 1,
+                    ttft_ms: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cost_microdollars: 0,
+                    replayed_from_cassette: false,
+                    // A compressible payload (stored deflated) and a short one (stored raw).
+                    request_json: json!({"system": "You are a careful agent. ".repeat(24)}),
+                    response_json: json!({"ok": true}),
+                },
+            )
+            .expect("step");
+        archive.verify_integrity().expect("clean archive verifies");
+
+        let rows: Vec<(String, String, i64, Vec<u8>)> = archive
+            .conn
+            .prepare("SELECT sha256, codec, raw_size, payload FROM blobs ORDER BY codec")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert_eq!(
+            rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(),
+            ["deflate", "none"]
+        );
+        archive
+            .conn
+            .execute_batch("PRAGMA foreign_keys = OFF")
+            .expect("fk off");
+
+        let assert_detected = |archive: &TraceArchive, what: &str| match archive.verify_integrity()
+        {
+            Err(
+                TraceFormatError::IntegrityMismatch { .. }
+                | TraceFormatError::CorruptBlob { .. }
+                | TraceFormatError::UnsupportedCodec(_)
+                | TraceFormatError::DanglingBlobReference { .. },
+            ) => {}
+            other => panic!("{what}: tamper not detected: {other:?}"),
+        };
+
+        let mut flips = 0;
+        let mut content_neutral = Vec::new();
+        for (digest, codec, raw_size, payload) in &rows {
+            let original = archive.get_blob(digest).expect("decode").expect("stored");
+            for byte in 0..payload.len() {
+                for bit in 0..8 {
+                    let mut tampered = payload.clone();
+                    tampered[byte] ^= 1 << bit;
+                    archive
+                        .conn
+                        .execute(
+                            "UPDATE blobs SET payload = ?1 WHERE sha256 = ?2",
+                            params![tampered, digest],
+                        )
+                        .expect("tamper payload");
+                    if archive.verify_integrity().is_ok() {
+                        let decoded = archive.get_blob(digest).expect("decode").expect("stored");
+                        assert_eq!(
+                            decoded, original,
+                            "{codec} byte {byte} bit {bit} changed data"
+                        );
+                        content_neutral.push((codec.clone(), payload.len() - byte, bit));
+                    } else {
+                        assert_detected(
+                            &archive,
+                            &format!("{codec} payload byte {byte} bit {bit}"),
+                        );
+                    }
+                    flips += 1;
+                }
+            }
+            let mut appended = payload.clone();
+            appended.extend_from_slice(b"\x00junk");
+            archive
+                .conn
+                .execute(
+                    "UPDATE blobs SET payload = ?1 WHERE sha256 = ?2",
+                    params![appended, digest],
+                )
+                .expect("append to payload");
+            assert_detected(&archive, &format!("{codec} payload with trailing bytes"));
+            archive
+                .conn
+                .execute(
+                    "UPDATE blobs SET payload = ?1 WHERE sha256 = ?2",
+                    params![payload, digest],
+                )
+                .expect("restore payload");
+
+            for bit in 0..63 {
+                let tampered = raw_size ^ (1_i64 << bit);
+                archive
+                    .conn
+                    .execute(
+                        "UPDATE blobs SET raw_size = ?1 WHERE sha256 = ?2",
+                        params![tampered, digest],
+                    )
+                    .expect("tamper raw_size");
+                assert_detected(&archive, &format!("{codec} raw_size bit {bit}"));
+                flips += 1;
+            }
+            archive
+                .conn
+                .execute(
+                    "UPDATE blobs SET raw_size = ?1 WHERE sha256 = ?2",
+                    params![raw_size, digest],
+                )
+                .expect("restore raw_size");
+
+            for (byte, original) in codec.bytes().enumerate() {
+                for bit in 0..7 {
+                    let mut tampered = codec.clone().into_bytes();
+                    tampered[byte] = original ^ (1 << bit);
+                    let tampered = String::from_utf8(tampered).expect("ascii");
+                    archive
+                        .conn
+                        .execute(
+                            "UPDATE blobs SET codec = ?1 WHERE sha256 = ?2",
+                            params![tampered, digest],
+                        )
+                        .expect("tamper codec");
+                    assert_detected(&archive, &format!("{codec} codec `{tampered}`"));
+                    flips += 1;
+                }
+            }
+            let swapped = if codec == "none" { "deflate" } else { "none" };
+            archive
+                .conn
+                .execute(
+                    "UPDATE blobs SET codec = ?1 WHERE sha256 = ?2",
+                    params![swapped, digest],
+                )
+                .expect("swap codec");
+            assert_detected(&archive, &format!("{codec} codec swapped to {swapped}"));
+            archive
+                .conn
+                .execute(
+                    "UPDATE blobs SET codec = ?1 WHERE sha256 = ?2",
+                    params![codec, digest],
+                )
+                .expect("restore codec");
+
+            for (byte, original) in digest.bytes().enumerate() {
+                let replacement = if original == b'0' { '1' } else { '0' };
+                let mut tampered = digest.clone();
+                tampered.replace_range(byte..=byte, &replacement.to_string());
+                archive
+                    .conn
+                    .execute(
+                        "UPDATE blobs SET sha256 = ?1 WHERE sha256 = ?2",
+                        params![tampered, digest],
+                    )
+                    .expect("tamper key");
+                assert_detected(&archive, &format!("{codec} key char {byte}"));
+                archive
+                    .conn
+                    .execute(
+                        "UPDATE blobs SET sha256 = ?1 WHERE sha256 = ?2",
+                        params![digest, tampered],
+                    )
+                    .expect("restore key");
+                flips += 1;
+            }
+            archive
+                .verify_integrity()
+                .expect("restored archive verifies");
+        }
+        let expected_flips: usize = rows
+            .iter()
+            .map(|(digest, codec, _, payload)| {
+                payload.len() * 8 + 63 + codec.len() * 7 + digest.len()
+            })
+            .sum();
+        assert_eq!(flips, expected_flips);
+        // Only padding bits (counted from the end, the byte just before the 4-byte Adler-32 trailer) of the
+        // deflate stream may be content-neutral, and there are at most 7 of them.
+        assert!(content_neutral.len() <= 7, "{content_neutral:?}");
+        assert!(
+            content_neutral
+                .iter()
+                .all(|(codec, from_end, _)| codec == "deflate" && *from_end == 5),
+            "{content_neutral:?}"
+        );
+
+        let (digest, ..) = &rows[1];
+        archive
+            .conn
+            .execute("DELETE FROM blobs WHERE sha256 = ?1", params![digest])
+            .expect("delete blob");
+        match archive.verify_integrity() {
+            Err(TraceFormatError::DanglingBlobReference {
+                run_id,
+                step_index,
+                digest: missing,
+            }) => {
+                assert_eq!((run_id.as_str(), step_index), ("r", 0));
+                assert_eq!(&missing, digest);
+            }
+            other => panic!("deleted blob not detected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn get_blob_refuses_payloads_that_inflate_past_raw_size() {
+        let mut archive = TraceArchive::open_in_memory().expect("open");
+        let raw = vec![b'a'; 64 * 1024];
+        let digest = archive.put_blob(&raw).expect("put");
+        archive
+            .conn
+            .execute(
+                "UPDATE blobs SET raw_size = 16 WHERE sha256 = ?1",
+                params![digest],
+            )
+            .expect("shrink raw_size");
+        match archive.get_blob(&digest) {
+            Err(TraceFormatError::CorruptBlob { reason, .. }) => {
+                assert_eq!(reason, "decoded 17 bytes but raw_size is 16");
+            }
+            other => panic!("oversized inflate not refused: {other:?}"),
+        }
     }
 
     #[test]
@@ -655,7 +1173,26 @@ mod tests {
         assert!(forked_steps[0].replayed_from_cassette);
         assert_eq!(forked_steps[0].cost_microdollars, 0);
 
-        let verified_blobs = archive.verify_integrity().expect("verify blobs");
-        assert_eq!(verified_blobs, 4);
+        let report = archive.verify_integrity().expect("verify blobs");
+        assert_eq!(report.blobs, 4);
+        assert_eq!(report.step_references, 6);
+
+        let exported = archive.export_runs().expect("export");
+        assert_eq!(
+            exported
+                .iter()
+                .map(|r| (r.run_id.as_str(), r.steps.len()))
+                .collect::<Vec<_>>(),
+            [("run-root", 2), ("run-fork-1", 1)]
+        );
+        assert_eq!(
+            exported[1].steps[0].request,
+            json!({"prompt": large_payload})
+        );
+        assert_eq!(exported[1].parent_run_id.as_deref(), Some("run-root"));
+        let wire = serde_json::to_value(&exported[1]).expect("serialize");
+        assert_eq!(wire["forkStepIndex"], 1);
+        assert_eq!(wire["steps"][0]["modelOrServer"], "gpt-5.4");
+        assert_eq!(wire["steps"][0]["replayedFromCassette"], true);
     }
 }
