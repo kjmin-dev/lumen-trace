@@ -1,0 +1,27 @@
+[package]
+name = "lumen-trace-recorder"
+description = "Live recording into .trace archives: the LLM HTTP/SSE proxy and the MCP stdio relay."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+lumen-trace-format.workspace = true
+lumen-trace-proxy.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

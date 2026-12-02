@@ -47,8 +47,9 @@ run = [
 description = "Format-check, Clippy-check, and test all Rust crates"
 run = [
   "cargo fmt --all -- --check",
-  "cargo clippy --all-targets -- -D warnings",
-  "cargo test --workspace",
+  # `--all-features` builds the `test-fixtures` scripted MCP server the live-recording test drives.
+  "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+  "cargo test --workspace --all-features",
 ]
 
 [tasks.gates]
