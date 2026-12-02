@@ -25,6 +25,7 @@ const STEP_KINDS: ReadonlySet<string> = new Set<StepKind>([
   'llm_completion',
   'mcp_tool_call',
   'mcp_resource_read',
+  'mcp_request',
   'subagent_spawn',
   'system_checkpoint',
 ]);
