@@ -48,3 +48,25 @@ jobs:
           install_args: rust
       - uses: Swatinem/rust-cache@v2
       - run: mise run check:rust
+
+  gates:
+    # Timing gates target dedicated Apple M-series hardware; shared runners are noisier, so this job reports
+    # the numbers without blocking. The deterministic compression gate is enforced by `cargo test` above.
+    name: Measurement gates (macOS arm64, informational)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust node pnpm
+      - uses: Swatinem/rust-cache@v2
+      - run: mise run gates 2>&1 | tee gates.txt
+      - if: always()
+        run: |
+          {
+            echo '### Measurement gates'
+            echo '```'
+            grep -E '^(\[gates\] )?(PASS|FAIL|    )' gates.txt || cat gates.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

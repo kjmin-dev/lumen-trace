@@ -14,6 +14,7 @@ export {
 } from './bundle.js';
 export {
   canonicalizeJson,
+  canonicallyEqual,
   computeClientCassetteKey,
   ForkSession,
   type ForkSessionOptions,
