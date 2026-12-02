@@ -11,7 +11,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-pub const TRACE_SCHEMA_VERSION: u32 = 1;
+mod chunking;
+
+/// Version 2 added the `chunks` table and the `chunked` blob codec. Opening a version 1 archive upgrades
+/// it in place (the change is additive); archives newer than this build are refused.
+pub const TRACE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum TraceFormatError {
@@ -35,6 +39,10 @@ pub enum TraceFormatError {
     },
     #[error("run `{0}` does not exist")]
     MissingRun(String),
+    #[error(
+        "archive schema version `{0}` is newer than this build supports ({TRACE_SCHEMA_VERSION})"
+    )]
+    UnsupportedSchemaVersion(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +82,8 @@ impl StepKind {
 pub enum BlobCodec {
     None,
     Deflate,
+    /// The payload is a manifest: the 32-byte SHA-256 digests of the blob's chunks, in order.
+    Chunked,
 }
 
 impl BlobCodec {
@@ -81,6 +91,7 @@ impl BlobCodec {
         match self {
             Self::None => "none",
             Self::Deflate => "deflate",
+            Self::Chunked => "chunked",
         }
     }
 
@@ -88,6 +99,7 @@ impl BlobCodec {
         match raw {
             "none" => Ok(Self::None),
             "deflate" => Ok(Self::Deflate),
+            "chunked" => Ok(Self::Chunked),
             other => Err(TraceFormatError::UnsupportedCodec(other.to_owned())),
         }
     }
@@ -161,9 +173,24 @@ pub fn compute_cassette_key(kind: StepKind, target: &str, canonical_request: &Va
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex_encode(&hasher.finalize())
+    hex_encode(&sha256(bytes))
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// Stores small or incompressible bytes raw and the rest zlib-deflated.
+fn encode_leaf(raw: &[u8]) -> Result<(BlobCodec, Vec<u8>), TraceFormatError> {
+    if raw.len() >= 128 {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(raw)?;
+        let compressed = encoder.finish()?;
+        if compressed.len() < raw.len() {
+            return Ok((BlobCodec::Deflate, compressed));
+        }
+    }
+    Ok((BlobCodec::None, raw.to_vec()))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -303,6 +330,13 @@ impl TraceArchive {
                  payload BLOB NOT NULL
              );
 
+             CREATE TABLE IF NOT EXISTS chunks (
+                 sha256 TEXT PRIMARY KEY,
+                 codec TEXT NOT NULL,
+                 raw_size INTEGER NOT NULL,
+                 payload BLOB NOT NULL
+             );
+
              CREATE TABLE IF NOT EXISTS runs (
                  run_id TEXT PRIMARY KEY,
                  agent_name TEXT NOT NULL,
@@ -332,8 +366,23 @@ impl TraceArchive {
 
              CREATE INDEX IF NOT EXISTS idx_steps_cassette ON steps(cassette_key);",
         )?;
+        let stored: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(version) = stored
+            && version
+                .parse::<u32>()
+                .map_or(true, |v| v > TRACE_SCHEMA_VERSION)
+        {
+            return Err(TraceFormatError::UnsupportedSchemaVersion(version));
+        }
         self.conn.execute(
-            "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?1)",
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
             params![TRACE_SCHEMA_VERSION.to_string()],
         )?;
         Ok(())
@@ -354,37 +403,48 @@ impl TraceArchive {
         Ok(())
     }
 
+    /// Stores `raw` under its SHA-256 digest (once) and returns the digest. Payloads of at least 16 KiB
+    /// are split into content-defined chunks stored once each across the whole archive, so a prompt
+    /// prefix every request repeats costs its bytes a single time.
     pub fn put_blob(&mut self, raw: &[u8]) -> Result<String, TraceFormatError> {
         let digest = sha256_hex(raw);
         let exists: Option<i64> = self
             .conn
-            .query_row(
-                "SELECT 1 FROM blobs WHERE sha256 = ?1",
-                params![digest],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT 1 FROM blobs WHERE sha256 = ?1")?
+            .query_row(params![digest], |row| row.get(0))
             .optional()?;
         if exists.is_some() {
             return Ok(digest);
         }
 
-        let (codec, stored) = if raw.len() >= 128 {
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-            encoder.write_all(raw)?;
-            let compressed = encoder.finish()?;
-            if compressed.len() < raw.len() {
-                (BlobCodec::Deflate, compressed)
-            } else {
-                (BlobCodec::None, raw.to_vec())
+        let tx = self.conn.transaction()?;
+        let (codec, stored) = if raw.len() >= chunking::CHUNKING_THRESHOLD {
+            let parts = chunking::chunks(raw);
+            let mut manifest = Vec::with_capacity(parts.len() * 32);
+            let mut insert_chunk = tx.prepare_cached(
+                "INSERT OR IGNORE INTO chunks (sha256, codec, raw_size, payload) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for part in parts {
+                let chunk_digest = sha256(part);
+                let (chunk_codec, chunk_payload) = encode_leaf(part)?;
+                insert_chunk.execute(params![
+                    hex_encode(&chunk_digest),
+                    chunk_codec.as_str(),
+                    part.len() as i64,
+                    chunk_payload
+                ])?;
+                manifest.extend_from_slice(&chunk_digest);
             }
+            drop(insert_chunk);
+            (BlobCodec::Chunked, manifest)
         } else {
-            (BlobCodec::None, raw.to_vec())
+            encode_leaf(raw)?
         };
-
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO blobs (sha256, codec, raw_size, payload) VALUES (?1, ?2, ?3, ?4)",
             params![digest, codec.as_str(), raw.len() as i64, stored],
         )?;
+        tx.commit()?;
         Ok(digest)
     }
 
@@ -397,7 +457,18 @@ impl TraceArchive {
         let Some((codec, raw_size, payload)) = row else {
             return Ok(None);
         };
-        decode_verified_blob(digest, &codec, raw_size, payload).map(Some)
+        decode_verified_blob(digest, &codec, raw_size, payload, &mut |chunk| {
+            self.fetch_chunk(chunk)
+        })
+        .map(Some)
+    }
+
+    fn fetch_chunk(&self, digest: &str) -> Result<Option<ChunkRow>, TraceFormatError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT codec, raw_size, payload FROM chunks WHERE sha256 = ?1")?
+            .query_row(params![digest], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?)
     }
 
     pub fn append_step(
@@ -594,6 +665,17 @@ impl TraceArchive {
     /// request and response hash resolves to a stored blob. Returns the first failure found.
     pub fn verify_integrity(&self) -> Result<IntegrityReport, TraceFormatError> {
         let mut report = IntegrityReport::default();
+        // Every chunk on its own first, so a damaged chunk no blob references is still reported.
+        let mut chunks = self
+            .conn
+            .prepare("SELECT sha256, codec, raw_size, payload FROM chunks")?;
+        let mut rows = chunks.query([])?;
+        while let Some(row) = rows.next()? {
+            let digest: String = row.get(0)?;
+            decode_verified_leaf(&digest, &row.get::<_, String>(1)?, row.get(2)?, row.get(3)?)?;
+            report.chunks += 1;
+        }
+
         let mut stmt = self
             .conn
             .prepare("SELECT sha256, codec, raw_size, payload FROM blobs")?;
@@ -603,7 +685,9 @@ impl TraceArchive {
             let codec: String = row.get(1)?;
             let raw_size: i64 = row.get(2)?;
             let payload: Vec<u8> = row.get(3)?;
-            let decoded = decode_verified_blob(&digest, &codec, raw_size, payload)?;
+            let decoded = decode_verified_blob(&digest, &codec, raw_size, payload, &mut |chunk| {
+                self.fetch_chunk(chunk)
+            })?;
             report.blobs += 1;
             report.raw_bytes += decoded.len() as u64;
         }
@@ -691,6 +775,8 @@ impl TraceArchive {
 pub struct IntegrityReport {
     /// Blobs decoded and matched against their SHA-256 key and stored size.
     pub blobs: u64,
+    /// Deduplicated chunks of large blobs, each matched against its own SHA-256 key.
+    pub chunks: u64,
     /// Total decoded payload bytes hashed.
     pub raw_bytes: u64,
     /// Step request/response hashes confirmed to resolve to a stored blob.
@@ -727,25 +813,100 @@ pub struct ExportedRun {
     pub steps: Vec<ExportedStep>,
 }
 
+/// A `chunks` row: codec, raw size, stored payload.
+type ChunkRow = (String, i64, Vec<u8>);
+
 /// Decodes a stored blob and proves it is the payload its key names: the codec must be known, the
-/// payload must inflate to exactly `raw_size` bytes with nothing left over, and those bytes must hash to
-/// `digest`. Any tamper of `codec`, `raw_size`, the key, or a payload byte that changes what it decodes to
-/// fails one of these checks. The only payload bits outside them are the up-to-7 zero padding bits that end
-/// a deflate stream: inflate ignores them, so flipping one yields the identical, hash-verified payload.
+/// payload must decode to exactly `raw_size` bytes with nothing left over, and those bytes must hash to
+/// `digest`. A chunked blob's manifest must list stored chunks, each of which passes the same checks
+/// against its own key before the reassembled whole is checked against the blob's.
+///
+/// Any tamper of a `codec`, `raw_size`, key, manifest, or payload byte that changes what it decodes to
+/// fails one of these checks. The only payload bits outside them are the up-to-7 zero padding bits that
+/// end a deflate stream: inflate ignores them, so flipping one yields the identical, hash-verified bytes.
 fn decode_verified_blob(
     digest: &str,
     codec: &str,
     raw_size: i64,
+    payload: Vec<u8>,
+    fetch_chunk: &mut dyn FnMut(&str) -> Result<Option<ChunkRow>, TraceFormatError>,
+) -> Result<Vec<u8>, TraceFormatError> {
+    let corrupt = |reason: String| TraceFormatError::CorruptBlob {
+        digest: digest.to_owned(),
+        reason,
+    };
+    let expected_len = expected_len(digest, raw_size)?;
+    let decoded = match BlobCodec::parse(codec)? {
+        BlobCodec::Chunked => {
+            if payload.is_empty() || !payload.len().is_multiple_of(32) {
+                return Err(corrupt(format!(
+                    "chunk manifest of {} bytes is not a list of SHA-256 digests",
+                    payload.len()
+                )));
+            }
+            let mut out =
+                Vec::with_capacity(usize::try_from(expected_len).unwrap_or(0).min(1 << 24));
+            for chunk_digest in payload.as_chunks::<32>().0.iter().map(|d| hex_encode(d)) {
+                let Some((chunk_codec, chunk_size, chunk_payload)) = fetch_chunk(&chunk_digest)?
+                else {
+                    return Err(corrupt(format!("chunk `{chunk_digest}` is missing")));
+                };
+                let bytes = match BlobCodec::parse(&chunk_codec) {
+                    Ok(BlobCodec::Chunked) => Err(TraceFormatError::UnsupportedCodec(chunk_codec)),
+                    Ok(_) => {
+                        decode_verified_leaf(&chunk_digest, &chunk_codec, chunk_size, chunk_payload)
+                    }
+                    Err(err) => Err(err),
+                }
+                .map_err(|err| corrupt(format!("chunk `{chunk_digest}`: {err}")))?;
+                if (out.len() + bytes.len()) as u64 > expected_len {
+                    return Err(corrupt(format!("chunks exceed raw_size {expected_len}")));
+                }
+                out.extend_from_slice(&bytes);
+            }
+            out
+        }
+        leaf => decode_leaf(digest, leaf, expected_len, payload)?,
+    };
+    check_decoded(digest, expected_len, &decoded)?;
+    Ok(decoded)
+}
+
+/// [`decode_verified_blob`] for a row that cannot reference chunks: a chunk, or a blob known to be a leaf.
+fn decode_verified_leaf(
+    digest: &str,
+    codec: &str,
+    raw_size: i64,
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, TraceFormatError> {
+    let expected_len = expected_len(digest, raw_size)?;
+    let decoded = match BlobCodec::parse(codec)? {
+        BlobCodec::Chunked => return Err(TraceFormatError::UnsupportedCodec(codec.to_owned())),
+        leaf => decode_leaf(digest, leaf, expected_len, payload)?,
+    };
+    check_decoded(digest, expected_len, &decoded)?;
+    Ok(decoded)
+}
+
+fn expected_len(digest: &str, raw_size: i64) -> Result<u64, TraceFormatError> {
+    u64::try_from(raw_size).map_err(|_| TraceFormatError::CorruptBlob {
+        digest: digest.to_owned(),
+        reason: format!("negative raw_size {raw_size}"),
+    })
+}
+
+fn decode_leaf(
+    digest: &str,
+    codec: BlobCodec,
+    expected_len: u64,
     payload: Vec<u8>,
 ) -> Result<Vec<u8>, TraceFormatError> {
     let corrupt = |reason: String| TraceFormatError::CorruptBlob {
         digest: digest.to_owned(),
         reason,
     };
-    let expected_len =
-        u64::try_from(raw_size).map_err(|_| corrupt(format!("negative raw_size {raw_size}")))?;
-    let decoded = match BlobCodec::parse(codec)? {
-        BlobCodec::None => payload,
+    match codec {
+        BlobCodec::None => Ok(payload),
         BlobCodec::Deflate => {
             // Read one byte past `raw_size` so a payload that inflates larger is caught without
             // inflating an unbounded amount.
@@ -762,23 +923,32 @@ fn decode_verified_blob(
                     payload.len() as u64 - decoder.total_in()
                 )));
             }
-            out
+            Ok(out)
         }
-    };
-    if decoded.len() as u64 != expected_len {
-        return Err(corrupt(format!(
-            "decoded {} bytes but raw_size is {expected_len}",
-            decoded.len()
-        )));
+        BlobCodec::Chunked => Err(TraceFormatError::UnsupportedCodec(
+            codec.as_str().to_owned(),
+        )),
     }
-    let actual = sha256_hex(&decoded);
+}
+
+fn check_decoded(digest: &str, expected_len: u64, decoded: &[u8]) -> Result<(), TraceFormatError> {
+    if decoded.len() as u64 != expected_len {
+        return Err(TraceFormatError::CorruptBlob {
+            digest: digest.to_owned(),
+            reason: format!(
+                "decoded {} bytes but raw_size is {expected_len}",
+                decoded.len()
+            ),
+        });
+    }
+    let actual = sha256_hex(decoded);
     if actual != digest {
         return Err(TraceFormatError::IntegrityMismatch {
             expected: digest.to_owned(),
             actual,
         });
     }
-    Ok(decoded)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -849,12 +1019,13 @@ mod tests {
         }
     }
 
-    /// Flips every bit of every stored byte, one at a time, in every column a blob row has. Each flip must
+    /// Flips every bit of every stored byte, one at a time, in every column of every `blobs` and `chunks`
+    /// row: a deflated blob, a raw blob, a chunked blob's manifest, and each of its chunks. Each flip must
     /// fail verification with an integrity error, never an unrelated one. The sole exception is a flip of
     /// the deflate padding bits in the byte before the Adler-32 trailer, which inflates to the identical
     /// payload: those must verify and must still decode to the original bytes.
     #[test]
-    fn verify_detects_every_single_bit_flip_in_every_blob_column() {
+    fn verify_detects_every_single_bit_flip_in_every_blob_and_chunk_column() {
         let mut archive = TraceArchive::open_in_memory().expect("open");
         archive
             .create_run(&RunMetadata {
@@ -865,41 +1036,62 @@ mod tests {
                 fork_step_index: None,
             })
             .expect("run");
-        archive
-            .append_step(
-                "r",
-                &StepInput {
-                    step_index: 0,
-                    kind: StepKind::LlmCompletion,
-                    name: "s".to_owned(),
-                    model_or_server: "m".to_owned(),
-                    started_at_ms: 0,
-                    duration_ms: 1,
-                    ttft_ms: None,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cost_microdollars: 0,
-                    replayed_from_cassette: false,
-                    // A compressible payload (stored deflated) and a short one (stored raw).
-                    request_json: json!({"system": "You are a careful agent. ".repeat(24)}),
-                    response_json: json!({"ok": true}),
-                },
-            )
-            .expect("step");
-        archive.verify_integrity().expect("clean archive verifies");
+        let large = (0..1_000).fold(String::new(), |mut out, i| {
+            let _ = writeln!(out, "line {i}: tool output");
+            out
+        });
+        for (step_index, request_json) in [
+            // A compressible payload (stored deflated), and one past the chunking threshold.
+            (0, json!({"system": "You are a careful agent. ".repeat(24)})),
+            (1, json!({"system": large})),
+        ] {
+            archive
+                .append_step(
+                    "r",
+                    &StepInput {
+                        step_index,
+                        kind: StepKind::LlmCompletion,
+                        name: "s".to_owned(),
+                        model_or_server: "m".to_owned(),
+                        started_at_ms: 0,
+                        duration_ms: 1,
+                        ttft_ms: None,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cost_microdollars: 0,
+                        replayed_from_cassette: false,
+                        request_json,
+                        // Short, so stored raw.
+                        response_json: json!({"ok": true}),
+                    },
+                )
+                .expect("step");
+        }
+        let clean = archive.verify_integrity().expect("clean archive verifies");
+        assert_eq!((clean.blobs, clean.step_references), (3, 4));
+        assert!(clean.chunks >= 3, "{clean:?}");
 
-        let rows: Vec<(String, String, i64, Vec<u8>)> = archive
-            .conn
-            .prepare("SELECT sha256, codec, raw_size, payload FROM blobs ORDER BY codec")
-            .expect("prepare")
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .expect("query")
-            .collect::<Result<_, _>>()
-            .expect("rows");
-        assert_eq!(
-            rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(),
-            ["deflate", "none"]
-        );
+        let mut rows: Vec<(&str, String, String, i64, Vec<u8>)> = Vec::new();
+        for table in ["blobs", "chunks"] {
+            let mut stmt = archive
+                .conn
+                .prepare(&format!(
+                    "SELECT sha256, codec, raw_size, payload FROM {table} ORDER BY codec, sha256"
+                ))
+                .expect("prepare");
+            let found: Vec<(String, String, i64, Vec<u8>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("rows");
+            rows.extend(found.into_iter().map(|(d, c, n, p)| (table, d, c, n, p)));
+        }
+        let codecs: std::collections::BTreeSet<_> =
+            rows.iter().map(|r| (r.0, r.2.as_str())).collect();
+        assert!(codecs.contains(&("blobs", "chunked")), "{codecs:?}");
+        assert!(codecs.contains(&("blobs", "deflate")), "{codecs:?}");
+        assert!(codecs.contains(&("blobs", "none")), "{codecs:?}");
+        assert!(codecs.contains(&("chunks", "deflate")), "{codecs:?}");
         archive
             .conn
             .execute_batch("PRAGMA foreign_keys = OFF")
@@ -915,128 +1107,103 @@ mod tests {
             ) => {}
             other => panic!("{what}: tamper not detected: {other:?}"),
         };
+        let set = |archive: &TraceArchive,
+                   table: &str,
+                   column: &str,
+                   value: &dyn rusqlite::ToSql,
+                   key: &str| {
+            archive
+                .conn
+                .execute(
+                    &format!("UPDATE {table} SET {column} = ?1 WHERE sha256 = ?2"),
+                    params![value, key],
+                )
+                .expect("update");
+        };
+        let originals: Vec<Vec<u8>> = rows
+            .iter()
+            .filter(|r| r.0 == "blobs")
+            .map(|r| archive.get_blob(&r.1).expect("decode").expect("stored"))
+            .collect();
+        let decodes_unchanged = |archive: &TraceArchive| {
+            rows.iter()
+                .filter(|r| r.0 == "blobs")
+                .zip(&originals)
+                .all(|(r, original)| {
+                    archive.get_blob(&r.1).ok().flatten().as_ref() == Some(original)
+                })
+        };
 
         let mut flips = 0;
         let mut content_neutral = Vec::new();
-        for (digest, codec, raw_size, payload) in &rows {
-            let original = archive.get_blob(digest).expect("decode").expect("stored");
+        for (table, digest, codec, raw_size, payload) in &rows {
+            let what = format!("{table} {codec} {}", &digest[..8]);
             for byte in 0..payload.len() {
                 for bit in 0..8 {
                     let mut tampered = payload.clone();
                     tampered[byte] ^= 1 << bit;
-                    archive
-                        .conn
-                        .execute(
-                            "UPDATE blobs SET payload = ?1 WHERE sha256 = ?2",
-                            params![tampered, digest],
-                        )
-                        .expect("tamper payload");
+                    set(&archive, table, "payload", &tampered, digest);
                     if archive.verify_integrity().is_ok() {
-                        let decoded = archive.get_blob(digest).expect("decode").expect("stored");
-                        assert_eq!(
-                            decoded, original,
-                            "{codec} byte {byte} bit {bit} changed data"
+                        assert!(
+                            decodes_unchanged(&archive),
+                            "{what} byte {byte} bit {bit} changed data"
                         );
-                        content_neutral.push((codec.clone(), payload.len() - byte, bit));
+                        content_neutral.push((*table, codec.clone(), payload.len() - byte));
                     } else {
-                        assert_detected(
-                            &archive,
-                            &format!("{codec} payload byte {byte} bit {bit}"),
-                        );
+                        assert_detected(&archive, &format!("{what} payload byte {byte} bit {bit}"));
                     }
                     flips += 1;
                 }
             }
             let mut appended = payload.clone();
             appended.extend_from_slice(b"\x00junk");
-            archive
-                .conn
-                .execute(
-                    "UPDATE blobs SET payload = ?1 WHERE sha256 = ?2",
-                    params![appended, digest],
-                )
-                .expect("append to payload");
-            assert_detected(&archive, &format!("{codec} payload with trailing bytes"));
-            archive
-                .conn
-                .execute(
-                    "UPDATE blobs SET payload = ?1 WHERE sha256 = ?2",
-                    params![payload, digest],
-                )
-                .expect("restore payload");
+            set(&archive, table, "payload", &appended, digest);
+            assert_detected(&archive, &format!("{what} payload with trailing bytes"));
+            set(&archive, table, "payload", payload, digest);
 
             for bit in 0..63 {
-                let tampered = raw_size ^ (1_i64 << bit);
-                archive
-                    .conn
-                    .execute(
-                        "UPDATE blobs SET raw_size = ?1 WHERE sha256 = ?2",
-                        params![tampered, digest],
-                    )
-                    .expect("tamper raw_size");
-                assert_detected(&archive, &format!("{codec} raw_size bit {bit}"));
+                set(
+                    &archive,
+                    table,
+                    "raw_size",
+                    &(raw_size ^ (1_i64 << bit)),
+                    digest,
+                );
+                assert_detected(&archive, &format!("{what} raw_size bit {bit}"));
                 flips += 1;
             }
-            archive
-                .conn
-                .execute(
-                    "UPDATE blobs SET raw_size = ?1 WHERE sha256 = ?2",
-                    params![raw_size, digest],
-                )
-                .expect("restore raw_size");
+            set(&archive, table, "raw_size", raw_size, digest);
 
             for (byte, original) in codec.bytes().enumerate() {
                 for bit in 0..7 {
                     let mut tampered = codec.clone().into_bytes();
                     tampered[byte] = original ^ (1 << bit);
                     let tampered = String::from_utf8(tampered).expect("ascii");
-                    archive
-                        .conn
-                        .execute(
-                            "UPDATE blobs SET codec = ?1 WHERE sha256 = ?2",
-                            params![tampered, digest],
-                        )
-                        .expect("tamper codec");
-                    assert_detected(&archive, &format!("{codec} codec `{tampered}`"));
+                    set(&archive, table, "codec", &tampered, digest);
+                    assert_detected(&archive, &format!("{what} codec `{tampered}`"));
                     flips += 1;
                 }
             }
-            let swapped = if codec == "none" { "deflate" } else { "none" };
-            archive
-                .conn
-                .execute(
-                    "UPDATE blobs SET codec = ?1 WHERE sha256 = ?2",
-                    params![swapped, digest],
-                )
-                .expect("swap codec");
-            assert_detected(&archive, &format!("{codec} codec swapped to {swapped}"));
-            archive
-                .conn
-                .execute(
-                    "UPDATE blobs SET codec = ?1 WHERE sha256 = ?2",
-                    params![codec, digest],
-                )
-                .expect("restore codec");
+            for other in ["none", "deflate", "chunked"]
+                .iter()
+                .filter(|c| *c != codec)
+            {
+                set(&archive, table, "codec", other, digest);
+                assert_detected(&archive, &format!("{what} codec swapped to {other}"));
+            }
+            set(&archive, table, "codec", codec, digest);
 
-            for (byte, original) in digest.bytes().enumerate() {
-                let replacement = if original == b'0' { '1' } else { '0' };
+            for byte in 0..digest.len() {
+                let replacement = if digest.as_bytes()[byte] == b'0' {
+                    "1"
+                } else {
+                    "0"
+                };
                 let mut tampered = digest.clone();
-                tampered.replace_range(byte..=byte, &replacement.to_string());
-                archive
-                    .conn
-                    .execute(
-                        "UPDATE blobs SET sha256 = ?1 WHERE sha256 = ?2",
-                        params![tampered, digest],
-                    )
-                    .expect("tamper key");
-                assert_detected(&archive, &format!("{codec} key char {byte}"));
-                archive
-                    .conn
-                    .execute(
-                        "UPDATE blobs SET sha256 = ?1 WHERE sha256 = ?2",
-                        params![digest, tampered],
-                    )
-                    .expect("restore key");
+                tampered.replace_range(byte..=byte, replacement);
+                set(&archive, table, "sha256", &tampered, digest);
+                assert_detected(&archive, &format!("{what} key char {byte}"));
+                set(&archive, table, "sha256", digest, &tampered);
                 flips += 1;
             }
             archive
@@ -1045,56 +1212,149 @@ mod tests {
         }
         let expected_flips: usize = rows
             .iter()
-            .map(|(digest, codec, _, payload)| {
+            .map(|(_, digest, codec, _, payload)| {
                 payload.len() * 8 + 63 + codec.len() * 7 + digest.len()
             })
             .sum();
         assert_eq!(flips, expected_flips);
-        // Only padding bits (counted from the end, the byte just before the 4-byte Adler-32 trailer) of the
-        // deflate stream may be content-neutral, and there are at most 7 of them.
-        assert!(content_neutral.len() <= 7, "{content_neutral:?}");
+        // Only deflate padding bits (in the byte just before the 4-byte Adler-32 trailer, counted from the
+        // end) may be content-neutral, at most 7 per deflated row.
+        let deflated_rows = rows.iter().filter(|r| r.2 == "deflate").count();
+        assert!(
+            content_neutral.len() <= 7 * deflated_rows,
+            "{content_neutral:?}"
+        );
         assert!(
             content_neutral
                 .iter()
-                .all(|(codec, from_end, _)| codec == "deflate" && *from_end == 5),
+                .all(|(_, codec, from_end)| codec == "deflate" && *from_end == 5),
             "{content_neutral:?}"
         );
 
-        let (digest, ..) = &rows[1];
+        let (_, digest, ..) = rows.iter().find(|r| r.0 == "chunks").expect("a chunk");
+        archive
+            .conn
+            .execute("DELETE FROM chunks WHERE sha256 = ?1", params![digest])
+            .expect("delete chunk");
+        match archive.verify_integrity() {
+            Err(TraceFormatError::CorruptBlob { reason, .. }) => {
+                assert_eq!(reason, format!("chunk `{digest}` is missing"));
+            }
+            other => panic!("deleted chunk not detected: {other:?}"),
+        }
+
+        let (_, digest, ..) = rows
+            .iter()
+            .find(|r| r.0 == "blobs" && r.2 == "none")
+            .expect("raw blob");
         archive
             .conn
             .execute("DELETE FROM blobs WHERE sha256 = ?1", params![digest])
             .expect("delete blob");
+        archive
+            .conn
+            .execute_batch("DELETE FROM chunks")
+            .expect("drop chunks");
+        archive
+            .conn
+            .execute("DELETE FROM blobs WHERE codec = 'chunked'", [])
+            .expect("drop chunked blob");
         match archive.verify_integrity() {
+            // Step 0's response (the raw blob) is the first reference, in (run, step) order, left dangling.
             Err(TraceFormatError::DanglingBlobReference {
                 run_id,
                 step_index,
                 digest: missing,
-            }) => {
-                assert_eq!((run_id.as_str(), step_index), ("r", 0));
-                assert_eq!(&missing, digest);
-            }
+            }) => assert_eq!((run_id.as_str(), step_index, &missing), ("r", 0, digest)),
             other => panic!("deleted blob not detected: {other:?}"),
         }
     }
 
     #[test]
-    fn get_blob_refuses_payloads_that_inflate_past_raw_size() {
+    fn deduplicates_chunks_shared_by_different_large_payloads() {
         let mut archive = TraceArchive::open_in_memory().expect("open");
-        let raw = vec![b'a'; 64 * 1024];
-        let digest = archive.put_blob(&raw).expect("put");
-        archive
+        let context = (0..2_000).fold(String::new(), |mut out, i| {
+            let _ = writeln!(out, "rule {i}: be precise");
+            out
+        });
+        let first = format!("{{\"history\":[],\"system\":{context:?}}}");
+        let second = format!("{{\"history\":[\"one more turn\"],\"system\":{context:?}}}");
+        let a = archive.put_blob(first.as_bytes()).expect("first");
+        let chunks_after_first: i64 = archive
             .conn
-            .execute(
-                "UPDATE blobs SET raw_size = 16 WHERE sha256 = ?1",
-                params![digest],
+            .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+            .expect("count");
+        let b = archive.put_blob(second.as_bytes()).expect("second");
+        let chunks_after_second: i64 = archive
+            .conn
+            .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+            .expect("count");
+        assert!(chunks_after_first >= 8, "{chunks_after_first}");
+        // Only the chunks around the insertion point are new.
+        assert!(
+            chunks_after_second - chunks_after_first <= 2,
+            "{chunks_after_second}"
+        );
+        assert_eq!(archive.get_blob(&a).expect("a"), Some(first.into_bytes()));
+        assert_eq!(archive.get_blob(&b).expect("b"), Some(second.into_bytes()));
+    }
+
+    #[test]
+    fn opening_upgrades_v1_archives_and_refuses_newer_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("v1.trace");
+        {
+            let conn = Connection::open(&path).expect("raw");
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('schema_version', '1');",
             )
-            .expect("shrink raw_size");
-        match archive.get_blob(&digest) {
-            Err(TraceFormatError::CorruptBlob { reason, .. }) => {
-                assert_eq!(reason, "decoded 17 bytes but raw_size is 16");
+            .expect("v1 meta");
+        }
+        let archive = TraceArchive::open(&path).expect("v1 opens");
+        let version: String = archive
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("version");
+        assert_eq!(version, TRACE_SCHEMA_VERSION.to_string());
+        drop(archive);
+
+        Connection::open(&path)
+            .expect("raw")
+            .execute(
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+                [],
+            )
+            .expect("bump");
+        assert!(matches!(
+            TraceArchive::open(&path),
+            Err(TraceFormatError::UnsupportedSchemaVersion(v)) if v == "99"
+        ));
+    }
+
+    #[test]
+    fn get_blob_refuses_payloads_that_decode_past_raw_size() {
+        let mut archive = TraceArchive::open_in_memory().expect("open");
+        for (len, expected) in [
+            (8 * 1024, "decoded 17 bytes but raw_size is 16"),
+            (64 * 1024, "chunks exceed raw_size 16"),
+        ] {
+            let digest = archive.put_blob(&vec![b'a'; len]).expect("put");
+            archive
+                .conn
+                .execute(
+                    "UPDATE blobs SET raw_size = 16 WHERE sha256 = ?1",
+                    params![digest],
+                )
+                .expect("shrink raw_size");
+            match archive.get_blob(&digest) {
+                Err(TraceFormatError::CorruptBlob { reason, .. }) => assert_eq!(reason, expected),
+                other => panic!("{len}: oversized decode not refused: {other:?}"),
             }
-            other => panic!("oversized inflate not refused: {other:?}"),
         }
     }
 
