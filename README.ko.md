@@ -16,7 +16,8 @@ Lumen Trace는 LLM 스트리밍 엔드포인트(OpenAI, Anthropic, Gemini, OpenR
 | --------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `crates/lumen-trace-format` | Rust 1.100, SQLite WAL, SHA-256, Deflate           | `.trace` 단일 파일 포맷, 중복 제거 압축 블롭 보트, 정규화 카세트 해시, 분기 계보 관리                         |
 | `crates/lumen-trace-proxy`  | Rust 1.100                                         | 임의 청크 경계에 안전한 SSE 토큰 타이밍 파서 및 MCP JSON-RPC 2.0 상관관계 분석기                              |
-| `crates/lumen-trace-cli`    | Rust 1.100, Clap                                   | `lumen-trace` 단일 바이너리 (`demo`, `inspect`, `verify`, `fork`)                                             |
+| `crates/lumen-trace-cli`    | Rust 1.100, Clap                                   | `lumen-trace` 단일 바이너리 (`demo`, `inspect`, `verify`, `fork`, `export`)                                   |
+| `crates/lumen-trace-gates`  | Rust 1.100                                         | 설계 문서의 측정 게이트를 재현하는 워크로드와 실행기                                                          |
 | `packages/core`             | TypeScript 7.1 (`tsrs`)                            | `@lumen-trace/core` 결정론적 `ForkSession` 리플레이 엔진 및 `@lumen-ticks/core`·`@lumen-timeline/core` 어댑터 |
 | `apps/console`              | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 스텝 워터폴, 분기 스크러버, 페이로드 검증을 제공하는 Flight Deck 웹 콘솔                                      |
 
@@ -26,6 +27,27 @@ Lumen Trace는 LLM 스트리밍 엔드포인트(OpenAI, Anthropic, Gemini, OpenR
 mise trust
 mise install
 mise run check
+```
+
+CLI로 `.trace` 기록을 만들고, 조회·검증한 뒤 콘솔용 번들로 내보냅니다:
+
+```sh
+cargo run -p lumen-trace -- demo session.trace
+cargo run -p lumen-trace -- inspect session.trace
+cargo run -p lumen-trace -- verify session.trace
+cargo run -p lumen-trace -- export session.trace -o session.json
+```
+
+Flight Deck 웹 콘솔은 데모 기록으로 열리며, `lumen-trace export`로 만든 번들을 열거나 끌어다 놓으면 해당 기록을 보여 줍니다:
+
+```sh
+pnpm dev:console
+```
+
+측정 게이트 실행 (릴리스 빌드, 목표치는 Apple M 시리즈 기준):
+
+```sh
+mise run gates
 ```
 
 ## 라이선스

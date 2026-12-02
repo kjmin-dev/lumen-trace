@@ -26,3 +26,5 @@ mise run check
 4. `rustfmt`, `clippy::all` + `clippy::pedantic` with `-D warnings` and `unsafe_code = "deny"`, and Cargo workspace tests (`mise run check:rust`).
 
 Read [AGENTS.md](AGENTS.md) and [docs/design.md](docs/design.md) before changing storage schemas or wiretap state machines.
+
+Changes to storage, canonical JSON, the wiretaps or `ForkSession` can move the [measurement gates](docs/design.md#6-measurement-gates). Run `mise run gates` on Apple Silicon before and after such a change and quote both results in the pull request.

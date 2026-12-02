@@ -16,7 +16,8 @@ Lumen Trace sits transparently across LLM streaming endpoints (OpenAI, Anthropic
 | --------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `crates/lumen-trace-format` | Rust 1.100, SQLite WAL, SHA-256, Deflate           | Portable `.trace` archive format, content-addressed blob store, canonical JSON cassette keys, and fork lineage              |
 | `crates/lumen-trace-proxy`  | Rust 1.100                                         | Chunk-boundary-safe SSE token timing parser and MCP JSON-RPC 2.0 request/response correlator                                |
-| `crates/lumen-trace-cli`    | Rust 1.100, Clap                                   | `lumen-trace` binary (`demo`, `inspect`, `verify`, `fork`)                                                                  |
+| `crates/lumen-trace-cli`    | Rust 1.100, Clap                                   | `lumen-trace` binary (`demo`, `inspect`, `verify`, `fork`, `export`)                                                        |
+| `crates/lumen-trace-gates`  | Rust 1.100                                         | Reproducible workloads and runner for the measurement gates in the design doc                                               |
 | `packages/core`             | TypeScript 7.1 (`tsrs`)                            | `@lumen-trace/core` deterministic `ForkSession` cassette replayer and `@lumen-ticks/core` / `@lumen-timeline/core` adapters |
 | `apps/console`              | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Flight Deck web inspector for step waterfalls, cassette fork scrubbing, and payload inspection                              |
 
@@ -36,12 +37,19 @@ Generate, inspect, fork, and verify a portable `.trace` flight recording from th
 cargo run -p lumen-trace -- demo session.trace
 cargo run -p lumen-trace -- inspect session.trace
 cargo run -p lumen-trace -- verify session.trace
+cargo run -p lumen-trace -- export session.trace -o session.json
 ```
 
-Launch the Flight Deck web inspector locally:
+Launch the Flight Deck web inspector locally. It opens on the demo recording; open or drop a bundle written by `lumen-trace export` to inspect your own:
 
 ```sh
 pnpm dev:console
+```
+
+Run the measurement gates (release build; targets are for Apple M-series):
+
+```sh
+mise run gates
 ```
 
 ## Deterministic fork replay in TypeScript
