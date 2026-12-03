@@ -77,6 +77,10 @@ pub enum StepKind {
     McpResourceRead,
     /// Any other MCP request: `initialize`, `tools/list`, `prompts/get`, or one the server sends the client.
     McpRequest,
+    /// A tool the agent runs itself, outside MCP (an OpenTelemetry `execute_tool` span).
+    ToolCall,
+    /// An embeddings request.
+    Embedding,
     SubagentSpawn,
     SystemCheckpoint,
 }
@@ -88,6 +92,8 @@ impl StepKind {
             Self::McpToolCall => "mcp_tool_call",
             Self::McpResourceRead => "mcp_resource_read",
             Self::McpRequest => "mcp_request",
+            Self::ToolCall => "tool_call",
+            Self::Embedding => "embedding",
             Self::SubagentSpawn => "subagent_spawn",
             Self::SystemCheckpoint => "system_checkpoint",
         }
@@ -99,6 +105,8 @@ impl StepKind {
             "mcp_tool_call" => Self::McpToolCall,
             "mcp_resource_read" => Self::McpResourceRead,
             "mcp_request" => Self::McpRequest,
+            "tool_call" => Self::ToolCall,
+            "embedding" => Self::Embedding,
             "subagent_spawn" => Self::SubagentSpawn,
             _ => Self::SystemCheckpoint,
         }
@@ -233,11 +241,19 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// Where canonical JSON text goes: a buffer, or straight into a hash.
 trait CanonicalSink {
     fn put(&mut self, bytes: &[u8]);
+    /// Writes `s` as `JSON.stringify` quotes it.
+    fn put_json_string(&mut self, s: &str);
 }
 
 impl CanonicalSink for Vec<u8> {
     fn put(&mut self, bytes: &[u8]) {
         self.extend_from_slice(bytes);
+    }
+
+    fn put_json_string(&mut self, s: &str) {
+        self.push(b'"');
+        escape_json_bytes(s.as_bytes(), self);
+        self.push(b'"');
     }
 }
 
@@ -258,6 +274,11 @@ impl BufferedHasher {
         }
     }
 
+    fn flush(&mut self) {
+        self.hasher.update(&self.buf);
+        self.buf.clear();
+    }
+
     fn finish(mut self) -> String {
         self.hasher.update(&self.buf);
         hex_encode(&self.hasher.finalize())
@@ -267,14 +288,25 @@ impl BufferedHasher {
 impl CanonicalSink for BufferedHasher {
     fn put(&mut self, bytes: &[u8]) {
         if self.buf.len() + bytes.len() > Self::BLOCK {
-            self.hasher.update(&self.buf);
-            self.buf.clear();
+            self.flush();
         }
         if bytes.len() >= Self::BLOCK {
             self.hasher.update(bytes);
         } else {
             self.buf.extend_from_slice(bytes);
         }
+    }
+
+    fn put_json_string(&mut self, s: &str) {
+        self.buf.push(b'"');
+        // Escaping works byte by byte (only ASCII bytes are ever escaped), so a string may be cut anywhere.
+        for segment in s.as_bytes().chunks(Self::BLOCK) {
+            escape_json_bytes(segment, &mut self.buf);
+            if self.buf.len() >= Self::BLOCK {
+                self.flush();
+            }
+        }
+        self.buf.push(b'"');
     }
 }
 
@@ -370,12 +402,80 @@ impl<S: CanonicalSink> Write for SinkWriter<'_, S> {
     }
 }
 
-/// `JSON.stringify` of a string. serde_json escapes exactly the same set (`"`, `\\`, and controls below
-/// U+0020, with the same short forms and lowercase `\u00xx`), which
-/// `json_string_escaping_follows_ecmascript_quote_json_string` pins down.
 fn write_json_string(s: &str, out: &mut impl CanonicalSink) {
-    // Writing a `str` into an infallible sink cannot fail.
-    let _ = serde_json::to_writer(SinkWriter(out), s);
+    out.put_json_string(s);
+}
+
+/// The inside of `JSON.stringify(s)` for the UTF-8 bytes of `s`: `"`, `\\` and controls below U+0020 are
+/// escaped, with the short forms `\b \t \n \f \r` and lowercase `\u00xx` for the rest; every other
+/// byte is copied. `json_string_escaping_follows_ecmascript_quote_json_string` pins this down.
+///
+/// Requests are long prose and code with an escape every few dozen bytes, so the scan reads eight bytes
+/// at a time and jumps straight to the next byte that needs escaping.
+fn escape_json_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(bytes.len());
+    let mut run_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(word) = bytes
+            .get(i..i + 8)
+            .and_then(|w| <[u8; 8]>::try_from(w).ok())
+        {
+            let mask = escape_mask(u64::from_le_bytes(word));
+            if mask == 0 {
+                i += 8;
+                continue;
+            }
+            // The lowest flagged byte is exact (see `escape_mask`).
+            i += (mask.trailing_zeros() / 8) as usize;
+        } else if !matches!(bytes[i], 0x00..=0x1f | b'"' | b'\\') {
+            i += 1;
+            continue;
+        }
+        let byte = bytes[i];
+        out.extend_from_slice(&bytes[run_start..i]);
+        let short = match byte {
+            b'"' => b'"',
+            b'\\' => b'\\',
+            0x08 => b'b',
+            b'\t' => b't',
+            b'\n' => b'n',
+            0x0c => b'f',
+            b'\r' => b'r',
+            _ => 0,
+        };
+        if short == 0 {
+            out.extend_from_slice(&[
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[usize::from(byte >> 4)],
+                HEX[usize::from(byte & 0xf)],
+            ]);
+        } else {
+            out.extend_from_slice(&[b'\\', short]);
+        }
+        i += 1;
+        run_start = i;
+    }
+    out.extend_from_slice(&bytes[run_start..]);
+}
+
+/// The high bit of each byte of `word` (little-endian) that may be `"`, `\\` or below 0x20. These are the
+/// "has a zero byte" and "has a byte less than n" bit tricks: a borrow only ever runs from a lower byte to
+/// a higher one, so the lowest flagged byte always needs escaping and a zero mask means none does.
+const fn escape_mask(word: u64) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    const fn zero_bytes(x: u64) -> u64 {
+        x.wrapping_sub(ONES) & !x
+    }
+    let control = word.wrapping_sub(ONES * 0x20) & !word;
+    let quote = zero_bytes(word ^ (ONES * b'"' as u64));
+    let backslash = zero_bytes(word ^ (ONES * b'\\' as u64));
+    (control | quote | backslash) & HIGHS
 }
 
 /// Writes `n` exactly as ECMAScript `Number.prototype.toString` (and so `JSON.stringify`) would after
@@ -776,35 +876,129 @@ impl TraceArchive {
     }
 
     pub fn list_steps(&self, run_id: &str) -> Result<Vec<StoredStep>, TraceFormatError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT step_index, kind, name, model_or_server, cassette_key, started_at_ms,
-                    duration_ms, ttft_ms, input_tokens, output_tokens, cost_microdollars,
-                    replayed_from_cassette, request_hash, response_hash
-             FROM steps WHERE run_id = ?1 ORDER BY step_index ASC",
-        )?;
-        let rows = stmt.query_map(params![run_id], |r| {
-            let kind_str: String = r.get(1)?;
-            let cost: i64 = r.get(10)?;
-            let replayed: i32 = r.get(11)?;
-            Ok(StoredStep {
-                step_index: r.get(0)?,
-                kind: StepKind::parse(&kind_str),
-                name: r.get(2)?,
-                model_or_server: r.get(3)?,
-                cassette_key: r.get(4)?,
-                started_at_ms: r.get(5)?,
-                duration_ms: r.get(6)?,
-                ttft_ms: r.get(7)?,
-                input_tokens: r.get(8)?,
-                output_tokens: r.get(9)?,
-                cost_microdollars: cost as u64,
-                replayed_from_cassette: replayed != 0,
-                request_hash: r.get(12)?,
-                response_hash: r.get(13)?,
-            })
-        })?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {STEP_COLUMNS} FROM steps WHERE run_id = ?1 ORDER BY step_index ASC"
+        ))?;
+        let rows = stmt.query_map(params![run_id], stored_step_from_row)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(TraceFormatError::from)
+    }
+
+    /// Appends `step` as [`Self::append_next_step`] does, unless the run already holds a record of the same
+    /// call: a step of `step.kind`, started within `window` (inclusive, in ms since the epoch), for which
+    /// `is_same_call` returns true. Returns `None` when a match kept the step out.
+    ///
+    /// The check and the insert share one immediate transaction, so two processes recording the same call
+    /// from different vantage points (a proxy and a span exporter) keep exactly one of them.
+    pub fn append_next_step_unless_recorded(
+        &mut self,
+        run_id: &str,
+        step: &StepInput,
+        window: (i64, i64),
+        is_same_call: impl Fn(&StoredStep) -> bool,
+    ) -> Result<Option<StoredStep>, TraceFormatError> {
+        let find_match = |conn: &Connection| -> Result<bool, TraceFormatError> {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {STEP_COLUMNS} FROM steps
+                 WHERE run_id = ?1 AND kind = ?2 AND started_at_ms BETWEEN ?3 AND ?4
+                   AND replayed_from_cassette = 0"
+            ))?;
+            let mut rows = stmt.query_map(
+                params![run_id, step.kind.as_str(), window.0, window.1],
+                stored_step_from_row,
+            )?;
+            rows.try_fold(false, |found, row| Ok(found || is_same_call(&row?)))
+        };
+        // Skip storing payloads for a call already recorded; the check is repeated under the write lock.
+        if find_match(&self.conn)? {
+            return Ok(None);
+        }
+        let stored = self.store_payloads(step)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if find_match(&tx)? {
+            return Ok(None);
+        }
+        let step_index: u32 = tx.query_row(
+            "SELECT COALESCE(MAX(step_index) + 1, 0) FROM steps WHERE run_id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )?;
+        insert_step(&tx, run_id, step_index, step, &stored)?;
+        tx.commit()?;
+        Ok(Some(stored.into_step(step_index, step)))
+    }
+
+    /// Renumbers a run's steps by start time, keeping the current order between steps that started in the
+    /// same millisecond. Live recorders number steps as calls finish, and spans arrive in batches after
+    /// the fact; once recording ends, numbering by start restores the order the agent made the calls in,
+    /// which is the order a cassette replays them in.
+    ///
+    /// A run that has been forked keeps its numbering, since its forks refer to it by step index. Returns
+    /// whether any step moved.
+    pub fn order_steps_by_start(&mut self, run_id: &str) -> Result<bool, TraceFormatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let forked: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM runs WHERE parent_run_id = ?1)",
+            params![run_id],
+            |r| r.get(0),
+        )?;
+        if forked {
+            return Ok(false);
+        }
+        let order: Vec<(u32, u32)> = {
+            let mut stmt = tx.prepare(
+                "SELECT step_index,
+                        ROW_NUMBER() OVER (ORDER BY started_at_ms ASC, step_index ASC) - 1
+                 FROM steps WHERE run_id = ?1",
+            )?;
+            stmt.query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        if order.iter().all(|(from, to)| from == to) {
+            return Ok(false);
+        }
+        // Two passes keep the primary key unique throughout: first out of the way (negative), then home.
+        tx.execute(
+            "UPDATE steps SET step_index = -1 - step_index WHERE run_id = ?1",
+            params![run_id],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE steps SET step_index = ?3 WHERE run_id = ?1 AND step_index = -1 - ?2",
+            )?;
+            for (from, to) in &order {
+                stmt.execute(params![run_id, from, to])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Copies committed pages from the write-ahead log into the main file without waiting for readers,
+    /// so a copy of the main file alone (what a browser reads) holds every step committed so far.
+    pub fn checkpoint(&self) -> Result<(), TraceFormatError> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// Checkpoints the whole log and truncates it, as a recorder does when it stops. Fails with a busy
+    /// error while another connection is reading or writing; the log is then left for SQLite to fold in.
+    pub fn checkpoint_and_truncate(&self) -> Result<(), TraceFormatError> {
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(TraceFormatError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("other connections kept the write-ahead log open".to_owned()),
+            )));
+        }
+        Ok(())
     }
 
     pub fn summarize_runs(&self) -> Result<Vec<RunSummary>, TraceFormatError> {
@@ -1081,6 +1275,32 @@ impl StoredPayloads {
             response_hash: self.response_hash,
         }
     }
+}
+
+const STEP_COLUMNS: &str = "step_index, kind, name, model_or_server, cassette_key, started_at_ms,
+     duration_ms, ttft_ms, input_tokens, output_tokens, cost_microdollars, replayed_from_cassette,
+     request_hash, response_hash";
+
+fn stored_step_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredStep> {
+    let kind_str: String = r.get(1)?;
+    let cost: i64 = r.get(10)?;
+    let replayed: i32 = r.get(11)?;
+    Ok(StoredStep {
+        step_index: r.get(0)?,
+        kind: StepKind::parse(&kind_str),
+        name: r.get(2)?,
+        model_or_server: r.get(3)?,
+        cassette_key: r.get(4)?,
+        started_at_ms: r.get(5)?,
+        duration_ms: r.get(6)?,
+        ttft_ms: r.get(7)?,
+        input_tokens: r.get(8)?,
+        output_tokens: r.get(9)?,
+        cost_microdollars: cost as u64,
+        replayed_from_cassette: replayed != 0,
+        request_hash: r.get(12)?,
+        response_hash: r.get(13)?,
+    })
 }
 
 fn insert_step(
@@ -1417,6 +1637,19 @@ mod tests {
             ]
             .map(str::to_owned),
         );
+        // Every escaped byte at every offset of the eight-byte scan, between ASCII and multi-byte text.
+        for special in (0_u8..0x20).chain(*b"\"\\").map(char::from) {
+            for filler in ["abcdefghijklmnopq", "é안🦀éé안🦀"] {
+                let chars: Vec<char> = filler.chars().collect();
+                for at in 0..=chars.len() {
+                    let mut sample: String = chars[..at].iter().collect();
+                    sample.push(special);
+                    sample.extend(&chars[at..]);
+                    sample.push(special);
+                    samples.push(sample);
+                }
+            }
+        }
         for sample in samples {
             let mut ours = Vec::new();
             write_json_string(&sample, &mut ours);
@@ -1424,6 +1657,22 @@ mod tests {
                 String::from_utf8(ours).expect("utf-8"),
                 quote_json_string(&sample),
                 "{sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cassette_keys_hash_exactly_the_canonical_text_across_hash_blocks() {
+        // Strings longer than the hasher's 64 KiB block, with escapes and multi-byte characters on both
+        // sides of every block boundary, keyed by streaming and by hashing the materialized text.
+        let line = "fn main() {\n\tprintln!(\"é 안 🦀 \\\\ {}\", 1);\u{1}\n}\n";
+        for len in [65_535, 65_536, 65_537, 200_003] {
+            let text: String = line.chars().cycle().take(len).collect();
+            let request = json!({ "messages": [{ "content": text, "role": "user" }], "z": [text] });
+            assert_eq!(
+                compute_cassette_key(StepKind::LlmCompletion, "m", &request),
+                sha256_hex(format!("llm_completion:m:{}", canonical_json(&request)).as_bytes()),
+                "{len}"
             );
         }
     }
@@ -1994,5 +2243,110 @@ mod tests {
         assert_eq!(steps.len(), 3 * PER_WRITER);
         assert!(steps.iter().all(|s| s.kind == StepKind::McpRequest));
         archive.verify_integrity().expect("verify");
+    }
+
+    fn run(run_id: &str) -> RunMetadata {
+        RunMetadata {
+            run_id: run_id.to_owned(),
+            agent_name: "agent".to_owned(),
+            created_at_ms: 1,
+            parent_run_id: None,
+            fork_step_index: None,
+        }
+    }
+
+    #[test]
+    fn steps_are_renumbered_by_start_unless_the_run_was_forked() {
+        let mut archive = TraceArchive::open_in_memory().expect("archive");
+        archive.ensure_run(&run("r")).expect("run");
+        // Finished (appended) in a different order from the one they started in; b and c tie.
+        for (name, started) in [("c", 30), ("a", 10), ("d", 40), ("b", 30)] {
+            let mut step = live_step(name, serde_json::json!({ "name": name }));
+            step.started_at_ms = started;
+            archive.append_next_step("r", &step).expect("append");
+        }
+        let names = |archive: &TraceArchive| -> Vec<(u32, String)> {
+            archive
+                .list_steps("r")
+                .expect("steps")
+                .into_iter()
+                .map(|s| (s.step_index, s.name))
+                .collect()
+        };
+        assert!(archive.order_steps_by_start("r").expect("order"));
+        assert_eq!(
+            names(&archive),
+            [
+                (0, "a".to_owned()),
+                (1, "c".to_owned()),
+                (2, "b".to_owned()),
+                (3, "d".to_owned())
+            ],
+            "ties keep the order they were recorded in"
+        );
+        assert!(
+            !archive.order_steps_by_start("r").expect("again"),
+            "already in order"
+        );
+        archive.verify_integrity().expect("verify");
+
+        let mut late = live_step("first", serde_json::json!({}));
+        late.started_at_ms = 0;
+        archive.append_next_step("r", &late).expect("append");
+        archive.fork_run("r", "fork", 2, 50).expect("fork");
+        assert!(
+            !archive.order_steps_by_start("r").expect("forked"),
+            "forks refer to the parent by step index"
+        );
+        assert_eq!(names(&archive)[4].1, "first");
+    }
+
+    #[test]
+    fn a_call_already_recorded_is_not_appended_twice() {
+        let mut archive = TraceArchive::open_in_memory().expect("archive");
+        archive.ensure_run(&run("r")).expect("run");
+        let mut proxied = live_step("tools/call:read", serde_json::json!({"from": "relay"}));
+        proxied.kind = StepKind::McpToolCall;
+        proxied.started_at_ms = 1_000;
+        archive.append_next_step("r", &proxied).expect("append");
+
+        let mut span = proxied.clone();
+        span.request_json = serde_json::json!({"from": "span"});
+        span.started_at_ms = 1_004;
+        let same_name = |s: &StoredStep| s.name == "tools/call:read";
+        let kept = archive
+            .append_next_step_unless_recorded("r", &span, (900, 1_100), same_name)
+            .expect("append");
+        assert!(kept.is_none(), "the relay already recorded this call");
+
+        // Outside the window, of another kind, or failing the predicate: a different call.
+        let outside = archive
+            .append_next_step_unless_recorded("r", &span, (1_001, 1_100), same_name)
+            .expect("append");
+        assert_eq!(outside.map(|s| s.step_index), Some(1));
+        let mut other_kind = span.clone();
+        other_kind.kind = StepKind::ToolCall;
+        let kept = archive
+            .append_next_step_unless_recorded("r", &other_kind, (0, 5_000), |_| true)
+            .expect("append");
+        assert_eq!(kept.map(|s| s.step_index), Some(2));
+        assert_eq!(archive.list_steps("r").expect("steps").len(), 3);
+        archive.verify_integrity().expect("verify");
+    }
+
+    #[test]
+    fn new_step_kinds_round_trip_through_their_names() {
+        for kind in [
+            StepKind::LlmCompletion,
+            StepKind::McpToolCall,
+            StepKind::McpResourceRead,
+            StepKind::McpRequest,
+            StepKind::ToolCall,
+            StepKind::Embedding,
+            StepKind::SubagentSpawn,
+            StepKind::SystemCheckpoint,
+        ] {
+            assert_eq!(StepKind::parse(kind.as_str()), kind);
+        }
     }
 }
