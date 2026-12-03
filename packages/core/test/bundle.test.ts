@@ -4,6 +4,7 @@ import {
   ForkSession,
   parseTraceBundle,
   ReplayDivergenceError,
+  toTimelineSwimlanes,
   TraceBundleError,
 } from '../src/index.js';
 
@@ -37,6 +38,22 @@ describe('parseTraceBundle', () => {
     const [root] = bundle.runs;
     expect(root?.steps[1]?.kind).toBe('mcp_tool_call');
     expect(root?.steps[0]?.cassetteKey).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('accepts tool calls and embeddings recorded from OpenTelemetry spans', () => {
+    const withKinds = mutated((b) => {
+      const steps = b.runs[0]?.['steps'] as { [key: string]: unknown }[];
+      if (steps[0]) steps[0]['kind'] = 'embedding';
+      if (steps[1]) steps[1]['kind'] = 'tool_call';
+    });
+    const [root] = parseTraceBundle(withKinds).runs;
+    if (!root) throw new Error('fixture has no root run');
+    expect(root.steps.map((s) => s.kind).slice(0, 2)).toEqual(['embedding', 'tool_call']);
+    expect(toTimelineSwimlanes(root).map((l) => l.trackId)).toEqual([
+      'track-llm',
+      'track-mcp',
+      'track-llm',
+    ]);
   });
 
   it.each([

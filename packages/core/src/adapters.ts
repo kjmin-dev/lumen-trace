@@ -57,13 +57,14 @@ export interface TimelineClipDescriptor {
 }
 
 /**
- * Adapter seam mapping agent & MCP spans onto multi-track clips for `@lumen-timeline/core` swimlanes.
+ * Adapter seam mapping agent & MCP spans onto multi-track clips for `@lumen-timeline/core` swimlanes:
+ * MCP requests and other tool calls share the tool lane; model calls (completions, embeddings) the other.
  */
 export function toTimelineSwimlanes(run: TraceRun): readonly TimelineClipDescriptor[] {
   const originMs = run.steps[0]?.startedAtMs ?? run.createdAtMs;
   return run.steps.map((step) => ({
     id: `${run.runId}:step:${step.stepIndex}`,
-    trackId: step.kind.startsWith('mcp_') ? 'track-mcp' : 'track-llm',
+    trackId: step.kind.startsWith('mcp_') || step.kind === 'tool_call' ? 'track-mcp' : 'track-llm',
     label: `${step.name} (${step.modelOrServer})`,
     kind: step.kind,
     startMs: Math.max(0, step.startedAtMs - originMs),

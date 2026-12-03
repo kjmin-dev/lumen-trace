@@ -28,6 +28,8 @@ const STEP_KINDS: ReadonlySet<string> = new Set<StepKind>([
   'mcp_request',
   'subagent_spawn',
   'system_checkpoint',
+  'tool_call',
+  'embedding',
 ]);
 
 type Fields = { readonly [key: string]: unknown };
