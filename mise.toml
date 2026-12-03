@@ -19,6 +19,7 @@ sources = [
   "pnpm-workspace.yaml",
   "packages/*/package.json",
   "apps/*/package.json",
+  "e2e/package.json",
 ]
 outputs = { auto = true }
 
@@ -70,6 +71,15 @@ run = [
   "python -W error -m unittest discover --start-directory python/tests --top-level-directory python/tests",
 ]
 
+[tasks."check:e2e"]
+description = "Record real SDKs (OpenAI, Anthropic, Gemini, MCP, OpenTelemetry) through lumen-trace into one run"
+depends = ["install"]
+run = [
+  "cargo build -p lumen-trace",
+  "pnpm --filter @lumen-trace/core run build",
+  "pnpm --filter @lumen-trace/e2e run test",
+]
+
 [tasks.gates]
 description = "Run the timing and size gates in docs/design.md (release build; targets are for Apple M-series)"
 depends = ["install"]
@@ -81,4 +91,4 @@ run = [
 
 [tasks.check]
 description = "Run every check enforced in CI"
-depends = ["check:docs", "check:workflows", "check:js", "check:rust", "check:py"]
+depends = ["check:docs", "check:workflows", "check:js", "check:rust", "check:py", "check:e2e"]
