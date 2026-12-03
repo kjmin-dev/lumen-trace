@@ -239,33 +239,3 @@ pub fn to_jsonl(run_id: &str, steps: &[StepInput]) -> Vec<u8> {
     }
     out
 }
-
-/// An `OpenAI`-style chat completion stream long enough to cover `chunk_sizes`, cut into reads of exactly
-/// those sizes. Token texts are 1-16 byte windows of real prose, as tokenizers emit.
-pub fn sse_reads(chunk_sizes: &[usize], seed: u64) -> Vec<Vec<u8>> {
-    let mut rng = Rng::new(seed);
-    let total: usize = chunk_sizes.iter().sum();
-    let mut stream = Vec::with_capacity(total + 512);
-    while stream.len() < total {
-        let token = window(PROSE, rng.range(0, PROSE.len()), rng.range(1, 16));
-        let event = json!({
-            "id": "chatcmpl-gate",
-            "object": "chat.completion.chunk",
-            "created": 1_764_590_000,
-            "model": "gpt-5.4",
-            "choices": [{"index": 0, "delta": {"content": token}, "finish_reason": null}],
-        });
-        stream.extend_from_slice(b"data: ");
-        if let Ok(bytes) = serde_json::to_vec(&event) {
-            stream.extend_from_slice(&bytes);
-        }
-        stream.extend_from_slice(b"\n\n");
-    }
-    let mut reads = Vec::with_capacity(chunk_sizes.len());
-    let mut offset = 0;
-    for &size in chunk_sizes {
-        reads.push(stream[offset..offset + size].to_vec());
-        offset += size;
-    }
-    reads
-}

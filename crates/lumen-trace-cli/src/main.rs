@@ -1,12 +1,22 @@
+use std::error::Error;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use lumen_trace_format::{
-    ExportedRun, RunMetadata, StepInput, StepKind, TraceArchive, TraceFormatError,
+    ExportedRun, RunMetadata, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
 };
+use lumen_trace_recorder::proxy::{self, ProxyConfig, Route};
+use lumen_trace_recorder::{RecordObserver, Recorder, mcp, now_ms};
 use serde::Serialize;
 use serde_json::json;
+
+/// How long a recorder waits on exit for steps still being written.
+const WRITER_DRAIN: Duration = Duration::from_secs(10);
 
 /// Identifies a console bundle; `parseTraceBundle` in `@lumen-trace/core` checks both fields.
 const BUNDLE_FORMAT: &str = "lumen-trace.bundle";
@@ -58,6 +68,40 @@ enum Command {
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
+    /// Record LLM API calls: serve a local proxy that forwards to the provider and records each JSON call.
+    ///
+    /// Point an SDK at a route instead of the provider, e.g.
+    /// `OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1` or
+    /// `ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic`. Responses, streamed or not, pass through
+    /// unchanged. Only request and response bodies are recorded: never headers, API keys or query strings.
+    Proxy {
+        #[command(flatten)]
+        target: RecordTarget,
+        /// Address to listen on. Port 0 picks a free port; the address is printed on start.
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        listen: SocketAddr,
+        /// Add or replace an upstream route, as NAME=URL: requests to `/NAME/...` go to `URL/...`.
+        /// Built in: openai, anthropic, openrouter and gemini.
+        #[arg(long = "route", value_name = "NAME=URL", value_parser = Route::parse)]
+        routes: Vec<Route>,
+    },
+    /// Record an MCP server: run it over stdio in place of the client's command and record each request.
+    ///
+    /// Configure the MCP client to launch `lumen-trace mcp --archive session.trace -- <command>` where it
+    /// launched `<command>`. Messages pass through unchanged; stdout carries only the server's output.
+    Mcp {
+        #[command(flatten)]
+        target: RecordTarget,
+        /// Server name in recorded steps (`mcp://NAME`). Defaults to the name the server reports.
+        #[arg(long)]
+        name: Option<String>,
+        /// Log every recorded step to stderr.
+        #[arg(long, short)]
+        verbose: bool,
+        /// The MCP server command and its arguments.
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        command: Vec<OsString>,
+    },
     /// Create a cassette-replayed fork branch inside an archive starting at `from_step`.
     Fork {
         /// Path to the `.trace` archive.
@@ -74,10 +118,41 @@ enum Command {
     },
 }
 
+/// Where a live recorder writes: an archive and the run it appends to.
+#[derive(Debug, Args)]
+struct RecordTarget {
+    /// `.trace` archive to record into; created if missing.
+    #[arg(long, env = "LUMEN_TRACE_ARCHIVE")]
+    archive: PathBuf,
+    /// Run to append steps to; created if missing. Give `proxy` and `mcp` the same id to record one
+    /// agent session as one run. Defaults to a new `run-<unix ms>` id.
+    #[arg(long, env = "LUMEN_TRACE_RUN_ID")]
+    run_id: Option<String>,
+    /// Agent name stored when the run is created.
+    #[arg(long, env = "LUMEN_TRACE_AGENT", default_value = "agent")]
+    agent: String,
+}
+
+impl RecordTarget {
+    fn run(&self) -> RunMetadata {
+        let created_at_ms = now_ms();
+        RunMetadata {
+            run_id: self
+                .run_id
+                .clone()
+                .unwrap_or_else(|| format!("run-{created_at_ms}")),
+            agent_name: self.agent.clone(),
+            created_at_ms,
+            parent_run_id: None,
+            fork_step_index: None,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
@@ -85,8 +160,29 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<(), TraceFormatError> {
+fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
     match cli.command {
+        Command::Proxy {
+            target,
+            listen,
+            routes,
+        } => run_proxy(&target, listen, routes),
+        Command::Mcp {
+            target,
+            name,
+            verbose,
+            command,
+        } => run_mcp(&target, name, verbose, &command),
+        command => {
+            run_archive_command(command)?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
+    match command {
+        Command::Proxy { .. } | Command::Mcp { .. } => unreachable!("handled by run"),
         Command::Demo { output } => {
             write_demo_archive(&output)?;
             println!("Wrote demo flight recording to {}", output.display());
@@ -174,6 +270,161 @@ fn run(cli: Cli) -> Result<(), TraceFormatError> {
     }
 }
 
+/// Logs each recorded step (when `verbose`) and every failure to stderr, prefixed with `tool`.
+fn step_logger(tool: &'static str, verbose: bool) -> RecordObserver {
+    Box::new(move |outcome| match outcome {
+        Ok(step) if verbose => eprintln!("{tool}: recorded {}", describe(step)),
+        Ok(_) => {}
+        Err(err) => eprintln!("{tool}: failed to record a step: {err}"),
+    })
+}
+
+fn describe(step: &StoredStep) -> String {
+    let mut line = format!(
+        "#{} {} ({}) {} ms",
+        step.step_index, step.name, step.model_or_server, step.duration_ms
+    );
+    if let Some(ttft) = step.ttft_ms {
+        let _ = write!(line, ", ttft {ttft} ms");
+    }
+    if step.input_tokens + step.output_tokens > 0 {
+        let _ = write!(
+            line,
+            ", {} in / {} out tok",
+            step.input_tokens, step.output_tokens
+        );
+    }
+    line
+}
+
+fn run_proxy(
+    target: &RecordTarget,
+    listen: SocketAddr,
+    extra_routes: Vec<Route>,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let run = target.run();
+    let recorder = Recorder::open(&target.archive, &run, Some(step_logger("proxy", true)))?;
+    let mut routes = proxy::default_routes();
+    for route in extra_routes {
+        proxy::upsert_route(&mut routes, route);
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let handle = recorder.handle();
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind(listen).await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        eprintln!("lumen-trace proxy listening on {base}");
+        eprintln!(
+            "recording run `{}` into {}; point SDK base URLs at a route:",
+            run.run_id,
+            target.archive.display()
+        );
+        for route in &routes {
+            eprintln!("  {base}/{:<12} -> {}", route.name, route.upstream);
+        }
+        eprintln!(
+            "  e.g. OPENAI_BASE_URL={base}/openai/v1  ANTHROPIC_BASE_URL={base}/anthropic"
+        );
+        eprintln!(
+            "record MCP servers into the same run: lumen-trace mcp --archive {} --run-id {} -- <command>",
+            target.archive.display(),
+            run.run_id
+        );
+        let config = ProxyConfig {
+            routes,
+            ..ProxyConfig::default()
+        };
+        proxy::serve(listener, config, handle, shutdown_signal()).await
+    })?;
+    // Calls still streaming after the drain timeout are cut off here, releasing their recorder handles.
+    drop(runtime);
+    match recorder.close(WRITER_DRAIN) {
+        Some(report) => eprintln!(
+            "lumen-trace proxy stopped: {} steps recorded into {}",
+            report.steps_written,
+            target.archive.display()
+        ),
+        None => eprintln!("lumen-trace proxy stopped before every step was written"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Resolves on Ctrl-C, or on SIGTERM where there is one.
+async fn shutdown_signal() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
+    }
+}
+
+fn run_mcp(
+    target: &RecordTarget,
+    name: Option<String>,
+    verbose: bool,
+    command: &[OsString],
+) -> Result<ExitCode, Box<dyn Error>> {
+    let run = target.run();
+    let recorder = Recorder::open(&target.archive, &run, Some(step_logger("mcp", verbose)))?;
+    // stdout belongs to the protocol: everything the relay says goes to stderr.
+    eprintln!(
+        "lumen-trace mcp: recording run `{}` into {}",
+        run.run_id,
+        target.archive.display()
+    );
+    let (program, args) = command.split_first().expect("clap requires a command");
+    let mut server = std::process::Command::new(program);
+    server.args(args);
+    let outcome = mcp::relay(
+        server,
+        std::io::stdin(),
+        std::io::stdout(),
+        recorder.handle(),
+        name,
+    )
+    .map_err(|err| format!("could not run `{}`: {err}", program.to_string_lossy()))?;
+    let report = recorder.close(WRITER_DRAIN);
+    if verbose {
+        eprintln!(
+            "lumen-trace mcp: server exited ({}); {} steps recorded, {} requests unanswered",
+            outcome.status,
+            report.map_or(0, |r| r.steps_written),
+            outcome.unanswered
+        );
+    }
+    Ok(exit_code_of(outcome.status))
+}
+
+/// The server's exit code, so the client sees the same result as without the relay.
+fn exit_code_of(status: std::process::ExitStatus) -> ExitCode {
+    if let Some(code) = status.code() {
+        return ExitCode::from(code as u8);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return ExitCode::from(128 + signal as u8);
+        }
+    }
+    ExitCode::FAILURE
+}
+
 fn write_demo_archive(path: &PathBuf) -> Result<(), TraceFormatError> {
     let mut store = TraceArchive::open(path)?;
     store.create_run(&RunMetadata {
@@ -247,12 +498,13 @@ mod tests {
     fn demo_and_verify_cli_workflow_succeeds() {
         let dir = tempfile::tempdir().expect("tempdir");
         let trace_file = dir.path().join("demo.trace");
-        run(Cli {
+        let code = run(Cli {
             command: Command::Demo {
                 output: trace_file.clone(),
             },
         })
         .expect("demo command");
+        assert_eq!(code, ExitCode::SUCCESS);
 
         let store = TraceArchive::open(&trace_file).expect("open");
         let summaries = store.summarize_runs().expect("summaries");

@@ -44,10 +44,14 @@ export function App() {
   useEffect(() => {
     const el = chartHostRef.current;
     if (!el || !series) return undefined;
+    // The chart sizes itself to its container (`autoSize`), so the container sets the height.
     const chart = createChart(el, {
       worker: false,
       theme: 'dark',
-      height: 200,
+      accessibility: {
+        label: 'Step latency',
+        description: 'Wall time of each step in milliseconds; replayed steps take 1 ms.',
+      },
     });
     const latency = chart.addSeries('histogram');
     latency.setData([...series.latencySeries]);
@@ -104,10 +108,10 @@ export function App() {
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <label className="cursor-pointer rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200 hover:border-emerald-500/60">
-            Open bundle…
+            Open .trace or bundle…
             <input
               type="file"
-              accept=".json,application/json"
+              accept=".trace,.json,application/json"
               className="sr-only"
               onChange={(event) => void openFile(event.target.files?.[0])}
             />
@@ -153,7 +157,7 @@ export function App() {
           saved ${(savedMicros / 1_000_000).toFixed(4)}
         </span>
         <span className="ml-auto font-mono text-xs text-zinc-500">
-          drop a `lumen-trace export` bundle anywhere to open it
+          drop a .trace archive or `lumen-trace export` bundle anywhere to open it
         </span>
       </div>
 
@@ -166,7 +170,7 @@ export function App() {
             steps &lt; {forkStep} replayed from cassette
           </span>
         </div>
-        <div ref={chartHostRef} className="w-full overflow-hidden rounded-lg" />
+        <div ref={chartHostRef} className="h-52 w-full overflow-hidden rounded-lg" />
       </section>
 
       <div className="grid gap-6 lg:grid-cols-2">

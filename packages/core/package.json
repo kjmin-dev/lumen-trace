@@ -21,6 +21,8 @@
   },
   "devDependencies": {
     "@types/node": "catalog:",
+    "@types/sql.js": "catalog:",
+    "sql.js": "catalog:",
     "tsrs": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"

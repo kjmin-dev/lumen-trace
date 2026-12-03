@@ -2,11 +2,12 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -17,6 +18,9 @@ mod chunking;
 /// Version 2 added the `chunks` table and the `chunked` blob codec. Opening a version 1 archive upgrades
 /// it in place (the change is additive); archives newer than this build are refused.
 pub const TRACE_SCHEMA_VERSION: u32 = 2;
+
+/// How long a write waits for another connection's write transaction before failing with `SQLITE_BUSY`.
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Decoded chunk bytes `verify_integrity` keeps in memory for reuse while reassembling blobs.
 const VERIFY_CHUNK_CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -71,6 +75,8 @@ pub enum StepKind {
     LlmCompletion,
     McpToolCall,
     McpResourceRead,
+    /// Any other MCP request: `initialize`, `tools/list`, `prompts/get`, or one the server sends the client.
+    McpRequest,
     SubagentSpawn,
     SystemCheckpoint,
 }
@@ -81,6 +87,7 @@ impl StepKind {
             Self::LlmCompletion => "llm_completion",
             Self::McpToolCall => "mcp_tool_call",
             Self::McpResourceRead => "mcp_resource_read",
+            Self::McpRequest => "mcp_request",
             Self::SubagentSpawn => "subagent_spawn",
             Self::SystemCheckpoint => "system_checkpoint",
         }
@@ -91,6 +98,7 @@ impl StepKind {
             "llm_completion" => Self::LlmCompletion,
             "mcp_tool_call" => Self::McpToolCall,
             "mcp_resource_read" => Self::McpResourceRead,
+            "mcp_request" => Self::McpRequest,
             "subagent_spawn" => Self::SubagentSpawn,
             _ => Self::SystemCheckpoint,
         }
@@ -425,27 +433,43 @@ pub struct TraceArchive {
 }
 
 impl TraceArchive {
+    /// Opens (creating if needed) an archive on disk. Several processes may record into one archive at
+    /// once, such as `lumen-trace proxy` and `lumen-trace mcp` for the same run: SQLite serializes their
+    /// writes, and a writer waits up to [`BUSY_TIMEOUT`] for another's transaction to finish.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, TraceFormatError> {
         let conn = Connection::open(path)?;
-        let archive = Self { conn };
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let mut archive = Self { conn };
         archive.init_schema()?;
         Ok(archive)
     }
 
     pub fn open_in_memory() -> Result<Self, TraceFormatError> {
         let conn = Connection::open_in_memory()?;
-        let archive = Self { conn };
+        let mut archive = Self { conn };
         archive.init_schema()?;
         Ok(archive)
     }
 
-    fn init_schema(&self) -> Result<(), TraceFormatError> {
-        self.conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
+    fn init_schema(&mut self) -> Result<(), TraceFormatError> {
+        // Switching a new file to WAL needs an exclusive lock that SQLite does not wait for, so a second
+        // process opening the same new archive retries instead of failing.
+        retry_while_busy(|| {
+            self.conn
+                .query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
+            Ok(())
+        })?;
+        self.conn
+            .execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        retry_while_busy(|| self.create_or_upgrade_schema())
+    }
 
-             CREATE TABLE IF NOT EXISTS meta (
+    fn create_or_upgrade_schema(&mut self) -> Result<(), TraceFormatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );
@@ -498,26 +522,48 @@ impl TraceArchive {
              CREATE INDEX IF NOT EXISTS idx_steps_live_cassette
                  ON steps(cassette_key, started_at_ms) WHERE replayed_from_cassette = 0;",
         )?;
-        let stored: Option<String> = self
-            .conn
+        let stored: Option<String> = tx
             .query_row(
                 "SELECT value FROM meta WHERE key = 'schema_version'",
                 [],
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(version) = stored
+        if let Some(version) = &stored
             && version
                 .parse::<u32>()
                 .map_or(true, |v| v > TRACE_SCHEMA_VERSION)
         {
-            return Err(TraceFormatError::UnsupportedSchemaVersion(version));
+            return Err(TraceFormatError::UnsupportedSchemaVersion(version.clone()));
         }
-        self.conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
-            params![TRACE_SCHEMA_VERSION.to_string()],
-        )?;
+        // Leave an archive that is already current untouched: inspecting or exporting one must not
+        // rewrite it.
+        let current = TRACE_SCHEMA_VERSION.to_string();
+        if stored.as_deref() != Some(current.as_str()) {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+                params![current],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Creates the run unless one with its id exists, and reports whether it did. Recorders sharing a run
+    /// id each call this; whichever comes first sets the agent name and creation time.
+    pub fn ensure_run(&mut self, metadata: &RunMetadata) -> Result<bool, TraceFormatError> {
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO runs (run_id, agent_name, created_at_ms, parent_run_id, fork_step_index)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                metadata.run_id,
+                metadata.agent_name,
+                metadata.created_at_ms,
+                metadata.parent_run_id,
+                metadata.fork_step_index,
+            ],
+        )?;
+        Ok(inserted == 1)
     }
 
     pub fn create_run(&mut self, metadata: &RunMetadata) -> Result<(), TraceFormatError> {
@@ -572,8 +618,9 @@ impl TraceArchive {
         } else {
             encode_leaf(raw)?
         };
+        // Another process may store the same payload between the check above and this transaction.
         tx.execute(
-            "INSERT INTO blobs (sha256, codec, raw_size, payload) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR IGNORE INTO blobs (sha256, codec, raw_size, payload) VALUES (?1, ?2, ?3, ?4)",
             params![digest, codec.as_str(), raw.len() as i64, stored],
         )?;
         tx.commit()?;
@@ -618,53 +665,44 @@ impl TraceArchive {
         run_id: &str,
         step: &StepInput,
     ) -> Result<StoredStep, TraceFormatError> {
+        let stored = self.store_payloads(step)?;
+        insert_step(&self.conn, run_id, step.step_index, step, &stored)?;
+        Ok(stored.into_step(step.step_index, step))
+    }
+
+    /// Appends `step` after the run's last step and returns it with the index it got; `step.step_index` is
+    /// ignored. The index is read and the row written in one immediate transaction, so recorders in
+    /// different processes appending to one run never collide: steps are numbered in the order they finish.
+    pub fn append_next_step(
+        &mut self,
+        run_id: &str,
+        step: &StepInput,
+    ) -> Result<StoredStep, TraceFormatError> {
+        let stored = self.store_payloads(step)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let step_index: u32 = tx.query_row(
+            "SELECT COALESCE(MAX(step_index) + 1, 0) FROM steps WHERE run_id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )?;
+        insert_step(&tx, run_id, step_index, step, &stored)?;
+        tx.commit()?;
+        Ok(stored.into_step(step_index, step))
+    }
+
+    fn store_payloads(&mut self, step: &StepInput) -> Result<StoredPayloads, TraceFormatError> {
         let req_bytes = serde_json::to_vec(&step.request_json)?;
         let res_bytes = serde_json::to_vec(&step.response_json)?;
-        let request_hash = self.put_blob(&req_bytes)?;
-        let response_hash = self.put_blob(&res_bytes)?;
-        let cassette_key =
-            compute_cassette_key(step.kind, &step.model_or_server, &step.request_json);
-
-        self.conn.execute(
-            "INSERT INTO steps (
-                run_id, step_index, kind, name, model_or_server, cassette_key,
-                started_at_ms, duration_ms, ttft_ms, input_tokens, output_tokens,
-                cost_microdollars, replayed_from_cassette, request_hash, response_hash
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                run_id,
-                step.step_index,
-                step.kind.as_str(),
-                step.name,
-                step.model_or_server,
-                cassette_key,
-                step.started_at_ms,
-                step.duration_ms,
-                step.ttft_ms,
-                step.input_tokens,
-                step.output_tokens,
-                step.cost_microdollars as i64,
-                i32::from(step.replayed_from_cassette),
-                request_hash,
-                response_hash,
-            ],
-        )?;
-
-        Ok(StoredStep {
-            step_index: step.step_index,
-            kind: step.kind,
-            name: step.name.clone(),
-            model_or_server: step.model_or_server.clone(),
-            cassette_key,
-            started_at_ms: step.started_at_ms,
-            duration_ms: step.duration_ms,
-            ttft_ms: step.ttft_ms,
-            input_tokens: step.input_tokens,
-            output_tokens: step.output_tokens,
-            cost_microdollars: step.cost_microdollars,
-            replayed_from_cassette: step.replayed_from_cassette,
-            request_hash,
-            response_hash,
+        Ok(StoredPayloads {
+            request_hash: self.put_blob(&req_bytes)?,
+            response_hash: self.put_blob(&res_bytes)?,
+            cassette_key: compute_cassette_key(
+                step.kind,
+                &step.model_or_server,
+                &step.request_json,
+            ),
         })
     }
 
@@ -996,6 +1034,87 @@ impl TraceArchive {
             })?;
         Ok(serde_json::from_slice(&raw)?)
     }
+}
+
+/// Runs `attempt` again while SQLite reports the database busy without having waited on the busy handler,
+/// up to [`BUSY_TIMEOUT`].
+fn retry_while_busy(
+    mut attempt: impl FnMut() -> Result<(), TraceFormatError>,
+) -> Result<(), TraceFormatError> {
+    let started = std::time::Instant::now();
+    loop {
+        match attempt() {
+            Err(TraceFormatError::Sqlite(err))
+                if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && started.elapsed() < BUSY_TIMEOUT =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// Digests of a step's stored payloads and its cassette key.
+struct StoredPayloads {
+    request_hash: String,
+    response_hash: String,
+    cassette_key: String,
+}
+
+impl StoredPayloads {
+    fn into_step(self, step_index: u32, step: &StepInput) -> StoredStep {
+        StoredStep {
+            step_index,
+            kind: step.kind,
+            name: step.name.clone(),
+            model_or_server: step.model_or_server.clone(),
+            cassette_key: self.cassette_key,
+            started_at_ms: step.started_at_ms,
+            duration_ms: step.duration_ms,
+            ttft_ms: step.ttft_ms,
+            input_tokens: step.input_tokens,
+            output_tokens: step.output_tokens,
+            cost_microdollars: step.cost_microdollars,
+            replayed_from_cassette: step.replayed_from_cassette,
+            request_hash: self.request_hash,
+            response_hash: self.response_hash,
+        }
+    }
+}
+
+fn insert_step(
+    conn: &Connection,
+    run_id: &str,
+    step_index: u32,
+    step: &StepInput,
+    stored: &StoredPayloads,
+) -> Result<(), TraceFormatError> {
+    conn.prepare_cached(
+        "INSERT INTO steps (
+            run_id, step_index, kind, name, model_or_server, cassette_key,
+            started_at_ms, duration_ms, ttft_ms, input_tokens, output_tokens,
+            cost_microdollars, replayed_from_cassette, request_hash, response_hash
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+    )?
+    .execute(params![
+        run_id,
+        step_index,
+        step.kind.as_str(),
+        step.name,
+        step.model_or_server,
+        stored.cassette_key,
+        step.started_at_ms,
+        step.duration_ms,
+        step.ttft_ms,
+        step.input_tokens,
+        step.output_tokens,
+        step.cost_microdollars as i64,
+        i32::from(step.replayed_from_cassette),
+        stored.request_hash,
+        stored.response_hash,
+    ])?;
+    Ok(())
 }
 
 /// Outcome of a successful [`TraceArchive::verify_integrity`] pass.
@@ -1799,5 +1918,81 @@ mod tests {
         assert_eq!(wire["forkStepIndex"], 1);
         assert_eq!(wire["steps"][0]["modelOrServer"], "gpt-5.4");
         assert_eq!(wire["steps"][0]["replayedFromCassette"], true);
+    }
+
+    fn live_step(name: &str, request: Value) -> StepInput {
+        StepInput {
+            step_index: u32::MAX,
+            kind: StepKind::McpRequest,
+            name: name.to_owned(),
+            model_or_server: "mcp://fs".to_owned(),
+            started_at_ms: 1,
+            duration_ms: 2,
+            ttft_ms: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_microdollars: 0,
+            replayed_from_cassette: false,
+            request_json: request,
+            response_json: serde_json::json!({"result": {}}),
+        }
+    }
+
+    /// `lumen-trace proxy` and `lumen-trace mcp` record one run from two processes; each holds its own
+    /// connection. Indices must come out contiguous and unique, and shared payloads stored once.
+    #[test]
+    fn recorders_on_separate_connections_append_to_one_run_without_collisions() {
+        const PER_WRITER: usize = 150;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shared.trace");
+        let run = RunMetadata {
+            run_id: "run-live".to_owned(),
+            agent_name: "agent".to_owned(),
+            created_at_ms: 1,
+            parent_run_id: None,
+            fork_step_index: None,
+        };
+        let writers: Vec<_> = (0..3)
+            .map(|writer| {
+                let path = path.clone();
+                let run = run.clone();
+                std::thread::spawn(move || {
+                    let mut archive = TraceArchive::open(&path).expect("open");
+                    archive.ensure_run(&run).expect("ensure run");
+                    (0..PER_WRITER)
+                        .map(|i| {
+                            // Every writer stores the same large payload too, racing on its blob and chunks.
+                            let shared = "shared context ".repeat(2_000);
+                            archive
+                                .append_next_step(
+                                    "run-live",
+                                    &live_step(
+                                        &format!("w{writer}-{i}"),
+                                        serde_json::json!({"shared": shared, "i": i}),
+                                    ),
+                                )
+                                .expect("append")
+                                .step_index
+                        })
+                        .collect::<Vec<u32>>()
+                })
+            })
+            .collect();
+        let mut indices: Vec<u32> = writers
+            .into_iter()
+            .flat_map(|w| w.join().expect("writer"))
+            .collect();
+        indices.sort_unstable();
+        assert_eq!(indices, (0..3 * PER_WRITER as u32).collect::<Vec<_>>());
+
+        let mut archive = TraceArchive::open(&path).expect("reopen");
+        assert!(
+            !archive.ensure_run(&run).expect("exists"),
+            "run created once"
+        );
+        let steps = archive.list_steps("run-live").expect("steps");
+        assert_eq!(steps.len(), 3 * PER_WRITER);
+        assert!(steps.iter().all(|s| s.kind == StepKind::McpRequest));
+        archive.verify_integrity().expect("verify");
     }
 }

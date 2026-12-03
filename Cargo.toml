@@ -12,15 +12,31 @@ publish = false
 [workspace.dependencies]
 lumen-trace-format = { path = "crates/lumen-trace-format" }
 lumen-trace-proxy = { path = "crates/lumen-trace-proxy" }
+lumen-trace-recorder = { path = "crates/lumen-trace-recorder" }
 
-clap = { version = "4.6.7", features = ["derive"] }
+bytes = "1.12.2"
+clap = { version = "4.6.7", features = ["derive", "env"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+http = "1.6.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "server-graceful"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
 rusqlite = { version = "0.38.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = [
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

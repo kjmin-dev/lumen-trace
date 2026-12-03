@@ -10,12 +10,34 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Builds `lumen-trace-fixture-mcp`, the scripted MCP server the live-recording test drives. Never shipped.
+test-fixtures = []
+
+[[bin]]
+name = "lumen-trace"
+path = "src/main.rs"
+
+[[bin]]
+name = "lumen-trace-fixture-mcp"
+path = "tests/fixtures/mcp_server.rs"
+required-features = ["test-fixtures"]
+test = false
+doc = false
+
+[[test]]
+name = "live_recording"
+required-features = ["test-fixtures"]
+
 [dependencies]
 clap.workspace = true
 lumen-trace-format.workspace = true
+lumen-trace-recorder.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
+reqwest = { workspace = true, features = ["blocking", "json"] }
 rusqlite.workspace = true
 tempfile.workspace = true

@@ -6,6 +6,16 @@ export {
   type TraceChartSeries,
 } from './adapters.js';
 export {
+  type ArchiveCodecs,
+  isSqliteDatabase,
+  readTraceArchive,
+  type SqlRowSource,
+  type SqlValue,
+  TRACE_SCHEMA_VERSION,
+  TraceArchiveError,
+  walFreeCopy,
+} from './archive.js';
+export {
   parseTraceBundle,
   TRACE_BUNDLE_FORMAT,
   TRACE_BUNDLE_VERSION,

@@ -1,5 +1,11 @@
-import { parseTraceBundle, type TraceBundle, TraceBundleError } from '@lumen-trace/core';
+import {
+  isSqliteDatabase,
+  parseTraceBundle,
+  type TraceBundle,
+  TraceBundleError,
+} from '@lumen-trace/core';
 import demoBundleJson from '../../../fixtures/demo-bundle.json';
+import { readTraceFile } from './trace-file.js';
 
 export interface LoadedBundle {
   readonly label: string;
@@ -12,23 +18,22 @@ export const DEMO_BUNDLE: LoadedBundle = {
   bundle: parseTraceBundle(demoBundleJson),
 };
 
-const SQLITE_MAGIC = 'SQLite format 3\u0000';
-
-/** Reads a user-chosen file as a bundle, explaining the fix when it is a raw `.trace` archive instead. */
+/** Reads a user-chosen file: a `.trace` archive, or a bundle written by `lumen-trace export`. */
 export async function loadBundleFile(file: File): Promise<LoadedBundle> {
-  const head = new TextDecoder('latin1').decode(
-    await file.slice(0, SQLITE_MAGIC.length).arrayBuffer(),
-  );
-  if (head === SQLITE_MAGIC) {
-    throw new Error(
-      `${file.name} is a .trace SQLite archive. Export it first: lumen-trace export ${file.name} -o bundle.json`,
-    );
+  if (isSqliteDatabase(new Uint8Array(await file.slice(0, 16).arrayBuffer()))) {
+    try {
+      return { label: file.name, bundle: await readTraceFile(file) };
+    } catch (error) {
+      throw new Error(`${file.name}: ${error instanceof Error ? error.message : String(error)}`, {
+        cause: error,
+      });
+    }
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(await file.text());
   } catch (error) {
-    throw new Error(`${file.name} is not JSON. Open a bundle written by lumen-trace export.`, {
+    throw new Error(`${file.name} is neither a .trace archive nor a JSON bundle.`, {
       cause: error,
     });
   }
