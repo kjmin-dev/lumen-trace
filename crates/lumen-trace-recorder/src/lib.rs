@@ -1,9 +1,15 @@
-//! Live recording into `.trace` archives with no application code changes: an HTTP proxy for LLM APIs
-//! ([`proxy`]) and a stdio relay for MCP servers ([`mcp`]), both appending to one run through a
-//! [`Recorder`].
+//! Live recording into `.trace` archives with no application code changes: an HTTP proxy for LLM APIs and
+//! Streamable HTTP MCP servers that also receives OpenTelemetry traces ([`proxy`], [`otlp`], [`genai`]),
+//! and a stdio relay for MCP servers ([`mcp`]), all appending to one run through a [`Recorder`]. LLM
+//! calls are priced from a table of list prices ([`pricing`]).
 
+pub mod genai;
 pub mod mcp;
+pub mod otlp;
+pub mod pricing;
 pub mod proxy;
 pub mod recorder;
 
-pub use recorder::{RecordObserver, Recorder, RecorderHandle, RecorderReport, now_ms};
+pub use recorder::{
+    RecordObserver, RecordOutcome, Recorder, RecorderHandle, RecorderReport, SameCall, now_ms,
+};

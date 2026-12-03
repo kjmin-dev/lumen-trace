@@ -10,8 +10,9 @@ use clap::{Args, Parser, Subcommand};
 use lumen_trace_format::{
     ExportedRun, RunMetadata, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
 };
-use lumen_trace_recorder::proxy::{self, ProxyConfig, Route};
-use lumen_trace_recorder::{RecordObserver, Recorder, mcp, now_ms};
+use lumen_trace_recorder::pricing::PriceTable;
+use lumen_trace_recorder::proxy::{self, ProxyConfig, Route, RouteKind};
+use lumen_trace_recorder::{RecordObserver, RecordOutcome, Recorder, mcp, now_ms};
 use serde::Serialize;
 use serde_json::json;
 
@@ -68,12 +69,15 @@ enum Command {
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
-    /// Record LLM API calls: serve a local proxy that forwards to the provider and records each JSON call.
+    /// Record LLM API calls, Streamable HTTP MCP servers and OpenTelemetry GenAI spans: serve a local proxy
+    /// that forwards to each upstream and records every call.
     ///
     /// Point an SDK at a route instead of the provider, e.g.
     /// `OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1` or
-    /// `ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic`. Responses, streamed or not, pass through
-    /// unchanged. Only request and response bodies are recorded: never headers, API keys or query strings.
+    /// `ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic`, an MCP client at an `--mcp-route`, and an
+    /// OpenTelemetry trace exporter at `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:8787/v1/traces`.
+    /// Responses, streamed or not, pass through unchanged. Only request and response bodies are recorded:
+    /// never headers, API keys or query strings.
     Proxy {
         #[command(flatten)]
         target: RecordTarget,
@@ -84,6 +88,14 @@ enum Command {
         /// Built in: openai, anthropic, openrouter and gemini.
         #[arg(long = "route", value_name = "NAME=URL", value_parser = Route::parse)]
         routes: Vec<Route>,
+        /// Add a Streamable HTTP MCP server, as NAME=URL with URL its MCP endpoint
+        /// (`http://127.0.0.1:3000/mcp`): point the MCP client at `/NAME` instead. Steps name it `mcp://NAME`.
+        #[arg(long = "mcp-route", value_name = "NAME=URL", value_parser = Route::parse_mcp)]
+        mcp_routes: Vec<Route>,
+        /// A JSON price table whose entries add to or replace the built-in list prices, for negotiated
+        /// rates or models the built-in table lacks. Same format as the built-in `prices.json`.
+        #[arg(long, env = "LUMEN_TRACE_PRICES", value_name = "FILE")]
+        prices: Option<PathBuf>,
     },
     /// Record an MCP server: run it over stdio in place of the client's command and record each request.
     ///
@@ -166,7 +178,14 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             target,
             listen,
             routes,
-        } => run_proxy(&target, listen, routes),
+            mcp_routes,
+            prices,
+        } => run_proxy(
+            &target,
+            listen,
+            routes.into_iter().chain(mcp_routes).collect(),
+            prices.as_deref(),
+        ),
         Command::Mcp {
             target,
             name,
@@ -273,9 +292,15 @@ fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
 /// Logs each recorded step (when `verbose`) and every failure to stderr, prefixed with `tool`.
 fn step_logger(tool: &'static str, verbose: bool) -> RecordObserver {
     Box::new(move |outcome| match outcome {
-        Ok(step) if verbose => eprintln!("{tool}: recorded {}", describe(step)),
-        Ok(_) => {}
-        Err(err) => eprintln!("{tool}: failed to record a step: {err}"),
+        RecordOutcome::Written(step) if verbose => {
+            eprintln!("{tool}: recorded {}", describe(step));
+        }
+        RecordOutcome::Duplicate(step) if verbose => eprintln!(
+            "{tool}: {} ({}) was already recorded",
+            step.name, step.model_or_server
+        ),
+        RecordOutcome::Written(_) | RecordOutcome::Duplicate(_) => {}
+        RecordOutcome::Failed(err) => eprintln!("{tool}: failed to record a step: {err}"),
     })
 }
 
@@ -301,7 +326,12 @@ fn run_proxy(
     target: &RecordTarget,
     listen: SocketAddr,
     extra_routes: Vec<Route>,
+    price_file: Option<&std::path::Path>,
 ) -> Result<ExitCode, Box<dyn Error>> {
+    let mut prices = PriceTable::builtin();
+    if let Some(path) = price_file {
+        prices.extend(PriceTable::from_file(path)?);
+    }
     let run = target.run();
     let recorder = Recorder::open(&target.archive, &run, Some(step_logger("proxy", true)))?;
     let mut routes = proxy::default_routes();
@@ -322,10 +352,17 @@ fn run_proxy(
             target.archive.display()
         );
         for route in &routes {
-            eprintln!("  {base}/{:<12} -> {}", route.name, route.upstream);
+            let kind = match route.kind {
+                RouteKind::Llm => "",
+                RouteKind::Mcp => " (MCP)",
+            };
+            eprintln!("  {base}/{:<12} -> {}{kind}", route.name, route.upstream);
         }
         eprintln!(
             "  e.g. OPENAI_BASE_URL={base}/openai/v1  ANTHROPIC_BASE_URL={base}/anthropic"
+        );
+        eprintln!(
+            "record OpenTelemetry GenAI spans: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT={base}/v1/traces"
         );
         eprintln!(
             "record MCP servers into the same run: lumen-trace mcp --archive {} --run-id {} -- <command>",
@@ -334,6 +371,7 @@ fn run_proxy(
         );
         let config = ProxyConfig {
             routes,
+            prices: std::sync::Arc::new(prices),
             ..ProxyConfig::default()
         };
         proxy::serve(listener, config, handle, shutdown_signal()).await
@@ -342,9 +380,10 @@ fn run_proxy(
     drop(runtime);
     match recorder.close(WRITER_DRAIN) {
         Some(report) => eprintln!(
-            "lumen-trace proxy stopped: {} steps recorded into {}",
+            "lumen-trace proxy stopped: {} steps recorded into {} ({} spans already recorded by the proxy or a relay)",
             report.steps_written,
-            target.archive.display()
+            target.archive.display(),
+            report.duplicates_skipped
         ),
         None => eprintln!("lumen-trace proxy stopped before every step was written"),
     }
@@ -395,11 +434,15 @@ fn run_mcp(
         std::io::stdin(),
         std::io::stdout(),
         recorder.handle(),
-        name,
+        mcp::RelayOptions {
+            server_name: name,
+            ..mcp::RelayOptions::default()
+        },
+        termination_signals()?,
     )
     .map_err(|err| format!("could not run `{}`: {err}", program.to_string_lossy()))?;
     let report = recorder.close(WRITER_DRAIN);
-    if verbose {
+    if verbose || outcome.unanswered > 0 {
         eprintln!(
             "lumen-trace mcp: server exited ({}); {} steps recorded, {} requests unanswered",
             outcome.status,
@@ -408,6 +451,32 @@ fn run_mcp(
         );
     }
     Ok(exit_code_of(outcome.status))
+}
+
+/// SIGTERM, SIGINT and SIGHUP sent to `lumen-trace mcp`, as signal numbers, for the relay to pass on to the
+/// server: the client's shutdown sequence is meant for the server, and the relay must not die first.
+#[cfg(unix)]
+fn termination_signals() -> std::io::Result<std::sync::mpsc::Receiver<i32>> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP])?;
+    std::thread::Builder::new()
+        .name("mcp-signals".to_owned())
+        .spawn(move || {
+            for signal in signals.forever() {
+                if sender.send(signal).is_err() {
+                    return;
+                }
+            }
+        })?;
+    Ok(receiver)
+}
+
+/// Elsewhere the console's Ctrl-C reaches the server directly; the relay gets no signals to pass on.
+#[cfg(not(unix))]
+fn termination_signals() -> std::io::Result<std::sync::mpsc::Receiver<i32>> {
+    let (_, receiver) = std::sync::mpsc::channel();
+    Ok(receiver)
 }
 
 /// The server's exit code, so the client sees the same result as without the relay.

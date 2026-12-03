@@ -1,11 +1,15 @@
 //! The archive writer every live recorder feeds.
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lumen_trace_format::{RunMetadata, StepInput, StoredStep, TraceArchive, TraceFormatError};
+use lumen_trace_format::{
+    RunMetadata, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
+};
 
 /// Milliseconds since the Unix epoch, the clock every `.trace` timestamp uses.
 pub fn now_ms() -> i64 {
@@ -14,17 +18,72 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// Called on the writer thread after each step commits, or with the error that kept it out.
-pub type RecordObserver = Box<dyn FnMut(Result<&StoredStep, &TraceFormatError>) + Send>;
+/// What became of one step handed to a recorder.
+#[derive(Debug)]
+pub enum RecordOutcome<'a> {
+    Written(&'a StoredStep),
+    /// Left out because the run already holds a record of the same call.
+    Duplicate(&'a StepInput),
+    Failed(&'a TraceFormatError),
+}
 
-/// Owns one `.trace` archive on a dedicated thread and appends the steps recorders send it, in the order
-/// they arrive, each in its own transaction, so a step is durable as soon as its call completes.
+/// Called on the writer thread with the outcome of each step.
+pub type RecordObserver = Box<dyn FnMut(RecordOutcome<'_>) + Send>;
+
+/// How to recognize a step that records the same call as one already in the run, seen from another
+/// vantage point: an OpenTelemetry span for a call the proxy or an MCP relay also recorded.
+///
+/// Only records made some other way count: two steps a recorder queued with a `SameCall` never match each
+/// other, so two identical calls made at once and both reported as spans are both kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SameCall {
+    /// Kinds an earlier record of the call may have.
+    pub kind: StepKind,
+    /// The earlier record names one of these models or servers; empty to accept any.
+    pub model_or_server: Vec<String>,
+    /// The earlier record has this name; `None` to accept any.
+    pub name: Option<String>,
+    /// How far apart the two records' start and end times may be.
+    pub tolerance_ms: i64,
+}
+
+impl SameCall {
+    fn matches(&self, step: &StepInput, earlier: &StoredStep) -> bool {
+        let ended = |start: i64, duration: u32| start + i64::from(duration);
+        (self.model_or_server.is_empty() || self.model_or_server.contains(&earlier.model_or_server))
+            && self.name.as_ref().is_none_or(|name| *name == earlier.name)
+            && (earlier.started_at_ms - step.started_at_ms).abs() <= self.tolerance_ms
+            && (ended(earlier.started_at_ms, earlier.duration_ms)
+                - ended(step.started_at_ms, step.duration_ms))
+            .abs()
+                <= self.tolerance_ms
+            // Token counts, when both records have them, must agree.
+            && (step.input_tokens == 0
+                || earlier.input_tokens == 0
+                || step.input_tokens == earlier.input_tokens)
+            && (step.output_tokens == 0
+                || earlier.output_tokens == 0
+                || step.output_tokens == earlier.output_tokens)
+    }
+}
+
+struct Job {
+    step: StepInput,
+    same_call: Option<SameCall>,
+    not_before: Option<Instant>,
+}
+
+/// Owns one `.trace` archive on a dedicated thread and appends the steps recorders send it, each in its
+/// own transaction, so a step is durable as soon as its call completes.
 ///
 /// SQLite writes are synchronous, so they stay off the threads that relay traffic: a recorder hands a
-/// finished step over and goes back to forwarding bytes.
+/// finished step over and goes back to forwarding bytes. When the writer has been idle briefly it
+/// checkpoints the write-ahead log into the main file, so a copy of the file taken while recording (what
+/// the browser console reads) holds every step written so far. When it stops, it renumbers the run's
+/// steps by start time.
 pub struct Recorder {
     run_id: String,
-    sender: Option<mpsc::Sender<StepInput>>,
+    sender: Option<mpsc::Sender<Job>>,
     worker: Option<JoinHandle<()>>,
     done: mpsc::Receiver<RecorderReport>,
 }
@@ -32,14 +91,29 @@ pub struct Recorder {
 /// A cloneable way to hand finished steps to a [`Recorder`].
 #[derive(Clone)]
 pub struct RecorderHandle {
-    sender: mpsc::Sender<StepInput>,
+    sender: mpsc::Sender<Job>,
 }
 
 impl RecorderHandle {
     /// Queues `step` for the archive; its `step_index` is assigned when it is written. Steps sent after the
     /// recorder has stopped are dropped.
     pub fn record(&self, step: StepInput) {
-        let _ = self.sender.send(step);
+        let _ = self.sender.send(Job {
+            step,
+            same_call: None,
+            not_before: None,
+        });
+    }
+
+    /// Queues `step` to be written no sooner than `delay` from now, and only if the run holds no record of
+    /// the same call by then. The delay lets a record made from another vantage point, possibly by
+    /// another process, land first. A recorder that stops writes delayed steps at once.
+    pub fn record_unless_recorded(&self, step: StepInput, same_call: SameCall, delay: Duration) {
+        let _ = self.sender.send(Job {
+            step,
+            same_call: Some(same_call),
+            not_before: Some(Instant::now() + delay),
+        });
     }
 }
 
@@ -48,6 +122,136 @@ impl RecorderHandle {
 pub struct RecorderReport {
     pub steps_written: u64,
     pub steps_failed: u64,
+    /// Steps left out because the run already recorded the same call.
+    pub duplicates_skipped: u64,
+    /// Whether closing renumbered the run's steps into start order.
+    pub reordered: bool,
+}
+
+/// How long the writer waits with nothing to do before it checkpoints the write-ahead log.
+const CHECKPOINT_WHEN_IDLE_FOR: Duration = Duration::from_millis(250);
+
+struct Writer {
+    archive: TraceArchive,
+    run_id: String,
+    observer: Option<RecordObserver>,
+    report: RecorderReport,
+    /// Steps written since the last checkpoint.
+    dirty: bool,
+    /// Indexes of the steps this writer wrote for jobs with a `SameCall` rule.
+    written_unless_recorded: HashSet<u32>,
+}
+
+impl Writer {
+    fn write(&mut self, job: &Job) {
+        let outcome = match &job.same_call {
+            None => self
+                .archive
+                .append_next_step(&self.run_id, &job.step)
+                .map(Some),
+            Some(same) => {
+                let window = (
+                    job.step.started_at_ms - same.tolerance_ms,
+                    job.step.started_at_ms + same.tolerance_ms,
+                );
+                let own = &self.written_unless_recorded;
+                let outcome = self.archive.append_next_step_unless_recorded(
+                    &self.run_id,
+                    &job.step,
+                    window,
+                    |earlier| {
+                        !own.contains(&earlier.step_index) && same.matches(&job.step, earlier)
+                    },
+                );
+                if let Ok(Some(stored)) = &outcome {
+                    self.written_unless_recorded.insert(stored.step_index);
+                }
+                outcome
+            }
+        };
+        let observed = match &outcome {
+            Ok(Some(stored)) => {
+                self.report.steps_written += 1;
+                self.dirty = true;
+                RecordOutcome::Written(stored)
+            }
+            Ok(None) => {
+                self.report.duplicates_skipped += 1;
+                RecordOutcome::Duplicate(&job.step)
+            }
+            Err(err) => {
+                self.report.steps_failed += 1;
+                RecordOutcome::Failed(err)
+            }
+        };
+        if let Some(observe) = self.observer.as_mut() {
+            observe(observed);
+        }
+    }
+
+    fn checkpoint_if_dirty(&mut self) {
+        if std::mem::take(&mut self.dirty) {
+            // A busy reader only postpones pages to the next checkpoint.
+            let _ = self.archive.checkpoint();
+        }
+    }
+
+    fn run(mut self, receiver: &mpsc::Receiver<Job>) -> RecorderReport {
+        // Delayed jobs, earliest first; the sequence number keeps equal deadlines in arrival order.
+        let mut delayed: BinaryHeap<Reverse<(Instant, u64)>> = BinaryHeap::new();
+        let mut parked: HashMap<u64, Job> = HashMap::new();
+        let mut sequence = 0_u64;
+        loop {
+            let now = Instant::now();
+            while let Some(Reverse((due, seq))) = delayed.peek().copied()
+                && due <= now
+            {
+                delayed.pop();
+                if let Some(job) = parked.remove(&seq) {
+                    self.write(&job);
+                }
+            }
+            let wait = delayed
+                .peek()
+                .map_or(CHECKPOINT_WHEN_IDLE_FOR, |Reverse((due, _))| {
+                    due.saturating_duration_since(now)
+                        .min(CHECKPOINT_WHEN_IDLE_FOR)
+                });
+            match receiver.recv_timeout(wait) {
+                Ok(job) => match job.not_before {
+                    Some(due) if due > Instant::now() => {
+                        sequence += 1;
+                        delayed.push(Reverse((due, sequence)));
+                        parked.insert(sequence, job);
+                    }
+                    _ => self.write(&job),
+                },
+                Err(RecvTimeoutError::Timeout) => {
+                    if delayed
+                        .peek()
+                        .is_none_or(|Reverse((due, _))| *due > Instant::now())
+                    {
+                        self.checkpoint_if_dirty();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        // Every sender is gone: nothing else can arrive, so delayed steps need wait no longer.
+        while let Some(Reverse((_, seq))) = delayed.pop() {
+            if let Some(job) = parked.remove(&seq) {
+                self.write(&job);
+            }
+        }
+        self.report.reordered = self
+            .archive
+            .order_steps_by_start(&self.run_id)
+            .unwrap_or(false);
+        if self.archive.checkpoint_and_truncate().is_err() {
+            self.checkpoint_if_dirty();
+        }
+        self.report
+    }
 }
 
 impl Recorder {
@@ -56,34 +260,25 @@ impl Recorder {
     pub fn open(
         archive: &Path,
         run: &RunMetadata,
-        mut observer: Option<RecordObserver>,
+        observer: Option<RecordObserver>,
     ) -> Result<Self, TraceFormatError> {
         let mut store = TraceArchive::open(archive)?;
         store.ensure_run(run)?;
-        let (sender, receiver) = mpsc::channel::<StepInput>();
+        let (sender, receiver) = mpsc::channel::<Job>();
         let (done_sender, done) = mpsc::channel();
         let run_id = run.run_id.clone();
-        let worker_run_id = run_id.clone();
+        let writer = Writer {
+            archive: store,
+            run_id: run_id.clone(),
+            observer,
+            report: RecorderReport::default(),
+            dirty: false,
+            written_unless_recorded: HashSet::new(),
+        };
         let worker = std::thread::Builder::new()
             .name("lumen-trace-writer".to_owned())
             .spawn(move || {
-                let mut report = RecorderReport::default();
-                for step in receiver {
-                    match store.append_next_step(&worker_run_id, &step) {
-                        Ok(stored) => {
-                            report.steps_written += 1;
-                            if let Some(observe) = observer.as_mut() {
-                                observe(Ok(&stored));
-                            }
-                        }
-                        Err(err) => {
-                            report.steps_failed += 1;
-                            if let Some(observe) = observer.as_mut() {
-                                observe(Err(&err));
-                            }
-                        }
-                    }
-                }
+                let report = writer.run(&receiver);
                 let _ = done_sender.send(report);
             })?;
         Ok(Self {
@@ -119,5 +314,173 @@ impl Recorder {
             let _ = worker.join();
         }
         report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn step(name: &str, kind: StepKind, started_at_ms: i64) -> StepInput {
+        StepInput {
+            step_index: 0,
+            kind,
+            name: name.to_owned(),
+            model_or_server: "mcp://fs".to_owned(),
+            started_at_ms,
+            duration_ms: 10,
+            ttft_ms: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_microdollars: 0,
+            replayed_from_cassette: false,
+            request_json: json!({ "name": name }),
+            response_json: json!({}),
+        }
+    }
+
+    fn run() -> RunMetadata {
+        RunMetadata {
+            run_id: "r".to_owned(),
+            agent_name: "a".to_owned(),
+            created_at_ms: 0,
+            parent_run_id: None,
+            fork_step_index: None,
+        }
+    }
+
+    #[test]
+    fn delayed_steps_wait_their_turn_and_duplicates_are_skipped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("t.trace");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let recorder = Recorder::open(
+            &path,
+            &run(),
+            Some(Box::new(move |outcome| {
+                log.lock().expect("log").push(match outcome {
+                    RecordOutcome::Written(s) => format!("wrote {}", s.name),
+                    RecordOutcome::Duplicate(s) => format!("skipped {}", s.name),
+                    RecordOutcome::Failed(e) => format!("failed {e}"),
+                });
+            })),
+        )
+        .expect("recorder");
+        let handle = recorder.handle();
+        let same = |name: &str| SameCall {
+            kind: StepKind::McpToolCall,
+            model_or_server: Vec::new(),
+            name: Some(name.to_owned()),
+            tolerance_ms: 500,
+        };
+        // A span for a call the relay records a moment later, and one for a call nobody else saw.
+        handle.record_unless_recorded(
+            step("tools/call:read", StepKind::McpToolCall, 1_000),
+            same("tools/call:read"),
+            Duration::from_millis(300),
+        );
+        handle.record_unless_recorded(
+            step("tools/call:write", StepKind::McpToolCall, 1_100),
+            same("tools/call:write"),
+            Duration::from_secs(60),
+        );
+        handle.record(step("tools/call:read", StepKind::McpToolCall, 1_002));
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            *seen.lock().expect("log"),
+            ["wrote tools/call:read", "skipped tools/call:read"],
+            "the delayed span waited and found the relay's record"
+        );
+        drop(handle);
+        let report = recorder.close(Duration::from_secs(5)).expect("closed");
+        assert_eq!(
+            *seen.lock().expect("log"),
+            [
+                "wrote tools/call:read",
+                "skipped tools/call:read",
+                "wrote tools/call:write"
+            ],
+            "closing writes delayed steps at once"
+        );
+        assert_eq!(
+            (
+                report.steps_written,
+                report.duplicates_skipped,
+                report.steps_failed
+            ),
+            (2, 1, 0)
+        );
+        assert!(
+            !path.with_extension("trace-wal").exists()
+                || std::fs::metadata(path.with_extension("trace-wal"))
+                    .expect("wal")
+                    .len()
+                    == 0,
+            "the log is folded into the main file on close"
+        );
+    }
+
+    #[test]
+    fn closing_renumbers_steps_by_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("t.trace");
+        let recorder = Recorder::open(&path, &run(), None).expect("recorder");
+        let handle = recorder.handle();
+        handle.record(step("second", StepKind::McpRequest, 20));
+        handle.record(step("first", StepKind::McpRequest, 10));
+        drop(handle);
+        let report = recorder.close(Duration::from_secs(5)).expect("closed");
+        assert!(report.reordered);
+        let names: Vec<String> = TraceArchive::open(&path)
+            .expect("open")
+            .list_steps("r")
+            .expect("steps")
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["first", "second"]);
+    }
+
+    #[test]
+    fn same_call_compares_times_names_models_and_tokens() {
+        let earlier = TraceArchive::open_in_memory()
+            .and_then(|mut a| {
+                a.ensure_run(&run())?;
+                let mut s = step("chat", StepKind::LlmCompletion, 1_000);
+                s.model_or_server = "gpt-4o".to_owned();
+                s.input_tokens = 10;
+                s.output_tokens = 5;
+                a.append_next_step("r", &s)
+            })
+            .expect("stored");
+        let rule = SameCall {
+            kind: StepKind::LlmCompletion,
+            model_or_server: vec!["gpt-4o".to_owned(), "gpt-4o-2024-08-06".to_owned()],
+            name: None,
+            tolerance_ms: 100,
+        };
+        let mut span = step("chat gpt-4o", StepKind::LlmCompletion, 1_050);
+        assert!(rule.matches(&span, &earlier), "tokens unknown on the span");
+        span.input_tokens = 10;
+        span.output_tokens = 5;
+        assert!(rule.matches(&span, &earlier));
+        span.output_tokens = 6;
+        assert!(!rule.matches(&span, &earlier), "different output");
+        span.output_tokens = 5;
+        span.duration_ms = 500;
+        assert!(!rule.matches(&span, &earlier), "ends much later");
+        span.duration_ms = 10;
+        span.started_at_ms = 1_200;
+        assert!(!rule.matches(&span, &earlier), "starts much later");
+        let other_model = SameCall {
+            model_or_server: vec!["gpt-5".to_owned()],
+            ..rule
+        };
+        assert!(!other_model.matches(&step("x", StepKind::LlmCompletion, 1_000), &earlier));
     }
 }

@@ -1,14 +1,17 @@
-//! The proxy in-process: disconnect propagation, request limits and the recorded step.
+//! The proxy in-process: disconnect propagation, request limits, the recorded step, Streamable HTTP MCP
+//! sessions and OTLP span ingestion.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use lumen_trace_format::{RunMetadata, StoredStep, TraceArchive};
-use lumen_trace_recorder::Recorder;
+use lumen_trace_format::{RunMetadata, StepKind, StoredStep, TraceArchive};
 use lumen_trace_recorder::proxy::{self, ProxyConfig, Route};
+use lumen_trace_recorder::{RecordOutcome, Recorder};
+use serde_json::{Value, json};
 
 /// A provider that streams `events` SSE events 10 ms apart and reports how far it got before the
 /// connection broke.
@@ -82,7 +85,9 @@ impl Harness {
                 fork_step_index: None,
             },
             Some(Box::new(move |outcome| {
-                let _ = observed.send(outcome.expect("step written").clone());
+                if let RecordOutcome::Written(step) = outcome {
+                    let _ = observed.send(step.clone());
+                }
             })),
         )
         .expect("recorder");
@@ -99,6 +104,7 @@ impl Harness {
         let config = ProxyConfig {
             routes,
             max_request_bytes,
+            otlp_grace: Duration::from_millis(300),
             ..ProxyConfig::default()
         };
         runtime.spawn(proxy::serve(listener, config, recorder.handle(), async {
@@ -124,6 +130,28 @@ impl Harness {
         )
         .expect("request");
         stream
+    }
+
+    /// Sends one request and reads the whole response: status, lowercase headers and body.
+    fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        let mut stream = TcpStream::connect(self.addr).expect("connect");
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nhost: proxy\r\nconnection: close\r\ncontent-length: {}\r\n",
+            body.len()
+        );
+        for (name, value) in headers {
+            let _ = write!(head, "{name}: {value}\r\n");
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).expect("head");
+        stream.write_all(body).expect("body");
+        read_response(&mut BufReader::new(stream))
     }
 
     fn stop(mut self) -> TraceArchive {
@@ -213,4 +241,471 @@ fn oversized_requests_are_refused_before_reaching_the_upstream() {
 
     let archive = harness.stop();
     assert_eq!(archive.summarize_runs().expect("runs")[0].step_count, 0);
+}
+
+/// Reads an HTTP/1.1 response written with `connection: close`, de-chunking the body.
+fn read_response(reader: &mut impl BufRead) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut status = String::new();
+    reader.read_line(&mut status).expect("status");
+    let code = status
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or_else(|| panic!("status line: {status}"));
+    let mut headers = Vec::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("header");
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').expect("header");
+        headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
+    }
+    let chunked = headers
+        .iter()
+        .any(|(n, v)| n == "transfer-encoding" && v.contains("chunked"));
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            let mut size = String::new();
+            reader.read_line(&mut size).expect("chunk size");
+            let size = usize::from_str_radix(size.trim(), 16).expect("hex size");
+            let mut chunk = vec![0; size + 2];
+            reader.read_exact(&mut chunk).expect("chunk");
+            if size == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..size]);
+        }
+    } else {
+        reader.read_to_end(&mut body).expect("body");
+    }
+    (code, headers, body)
+}
+
+fn header<'h>(headers: &'h [(String, String)], name: &str) -> Option<&'h str> {
+    headers
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+}
+
+/// A request as a fake upstream saw it.
+struct Seen {
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// An HTTP server answering each request (one per connection) with `respond`'s raw response.
+fn fake_upstream(
+    respond: impl Fn(&Seen) -> Vec<u8> + Send + Sync + 'static,
+) -> (SocketAddr, mpsc::Receiver<Seen>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (seen_sender, seen) = mpsc::channel();
+    let respond = std::sync::Arc::new(respond);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let (respond, seen_sender) = (std::sync::Arc::clone(&respond), seen_sender.clone());
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("header");
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').expect("header");
+                    headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
+                }
+                let length =
+                    header(&headers, "content-length").map_or(0, |v| v.parse().expect("length"));
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).expect("body");
+                let request = Seen {
+                    method: request_line
+                        .split(' ')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    headers,
+                    body,
+                };
+                let response = respond(&request);
+                let _ = seen_sender.send(request);
+                let _ = stream.write_all(&response);
+            });
+        }
+    });
+    (addr, seen)
+}
+
+fn http_response(status: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
+    let mut response = format!("HTTP/1.1 {status}\r\nconnection: close\r\n");
+    for (name, value) in headers {
+        let _ = write!(response, "{name}: {value}\r\n");
+    }
+    let _ = write!(response, "content-length: {}\r\n\r\n{body}", body.len());
+    response.into_bytes()
+}
+
+/// A Streamable HTTP MCP server: `initialize` starts session `s-1` (JSON response); `tools/call` answers
+/// over SSE after a progress notification; `slow` is never answered; notifications get `202`.
+fn fake_mcp_server() -> (SocketAddr, mpsc::Receiver<Seen>) {
+    fake_upstream(|request| {
+        if request.method == "DELETE" {
+            return http_response("200 OK", &[], "");
+        }
+        let message: Value = serde_json::from_slice(&request.body).expect("JSON-RPC");
+        let id = message["id"].clone();
+        match message["method"].as_str() {
+            Some("initialize") => http_response(
+                "200 OK",
+                &[("content-type", "application/json"), ("mcp-session-id", "s-1")],
+                &json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "weather", "version": "1"}}}).to_string(),
+            ),
+            Some("tools/call") if message["params"]["name"] == "slow" => {
+                b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: text/event-stream\r\n\r\n: waiting\n\n".to_vec()
+            }
+            Some("tools/call") => {
+                let mut response =
+                    b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: text/event-stream\r\n\r\n".to_vec();
+                response.extend_from_slice(
+                    format!(
+                        "event: message\ndata: {}\n\nevent: message\ndata: {}\n\n",
+                        json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}}),
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": "sunny"}]}})
+                    )
+                    .as_bytes(),
+                );
+                response
+            }
+            _ => http_response("202 Accepted", &[], ""),
+        }
+    })
+}
+
+#[test]
+fn streamable_http_mcp_sessions_are_recorded_like_the_stdio_relay() {
+    let (server, seen) = fake_mcp_server();
+    let harness = Harness::start(
+        vec![Route::parse_mcp(&format!("weather=http://{server}/mcp")).expect("route")],
+        1 << 20,
+    );
+    let post = |session: Option<&str>, message: &Value| {
+        let mut headers = vec![
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+        ];
+        if let Some(id) = session {
+            headers.push(("mcp-session-id", id));
+        }
+        harness.exchange("POST", "/weather", &headers, message.to_string().as_bytes())
+    };
+
+    let (status, headers, body) = post(
+        None,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(header(&headers, "mcp-session-id"), Some("s-1"));
+    let init: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(init["result"]["serverInfo"]["name"], "weather");
+    let (status, _, _) = post(
+        Some("s-1"),
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    );
+    assert_eq!(status, 202);
+    let (status, _, body) = post(
+        Some("s-1"),
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "forecast", "arguments": {"city": "Seoul"}, "_meta": {"progressToken": 2}}}),
+    );
+    assert_eq!(status, 200);
+    let body = String::from_utf8(body).expect("utf-8");
+    assert!(
+        body.contains("notifications/progress") && body.contains("sunny"),
+        "{body}"
+    );
+    // A call the server never answers, then the client ends the session.
+    let (status, _, _) = post(
+        Some("s-1"),
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "slow"}}),
+    );
+    assert_eq!(status, 200);
+    let (status, _, _) = harness.exchange("DELETE", "/weather", &[("mcp-session-id", "s-1")], b"");
+    assert_eq!(status, 200);
+
+    let upstream: Vec<Seen> = seen.try_iter().collect();
+    assert_eq!(upstream.len(), 5);
+    assert_eq!(
+        header(&upstream[2].headers, "mcp-session-id"),
+        Some("s-1"),
+        "the session header is forwarded"
+    );
+
+    let archive = harness.stop();
+    let steps = &archive.export_runs().expect("export")[0].steps;
+    let shape: Vec<(StepKind, &str, &str)> = steps
+        .iter()
+        .map(|s| (s.kind, s.name.as_str(), s.model_or_server.as_str()))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (StepKind::McpRequest, "initialize", "mcp://weather"),
+            (
+                StepKind::McpToolCall,
+                "tools/call:forecast",
+                "mcp://weather"
+            ),
+            (StepKind::McpToolCall, "tools/call:slow", "mcp://weather"),
+        ]
+    );
+    assert_eq!(
+        steps[1].request,
+        json!({"method": "tools/call", "params": {"name": "forecast", "arguments": {"city": "Seoul"}}})
+    );
+    assert_eq!(
+        steps[1].response,
+        json!({"result": {"content": [{"type": "text", "text": "sunny"}]}})
+    );
+    assert_eq!(steps[2].response, json!({"unanswered": true}));
+    assert!(!serde_json::to_string(steps).expect("json").contains("s-1"));
+}
+
+/// An OTLP/JSON export of `spans`, each `(name, kind, span id, parent id, start ms, end ms, attributes)`.
+fn otlp_json(spans: &[(&str, u8, &str, &str, i64, i64, Value)]) -> Vec<u8> {
+    let spans: Vec<Value> = spans
+        .iter()
+        .map(|(name, kind, id, parent, start, end, attributes)| {
+            let attributes: Vec<Value> = attributes
+                .as_object()
+                .expect("object")
+                .iter()
+                .map(|(key, value)| {
+                    let value = match value {
+                        Value::String(s) => json!({"stringValue": s}),
+                        Value::Number(n) if n.is_i64() => json!({"intValue": n.to_string()}),
+                        Value::Number(n) => json!({"doubleValue": n}),
+                        other => json!({"stringValue": other.to_string()}),
+                    };
+                    json!({"key": key, "value": value})
+                })
+                .collect();
+            json!({
+                "traceId": "0af7651916cd43dd8448eb211c80319c",
+                "spanId": id,
+                "parentSpanId": parent,
+                "name": name,
+                "kind": kind,
+                "startTimeUnixNano": (start * 1_000_000).to_string(),
+                "endTimeUnixNano": (end * 1_000_000).to_string(),
+                "attributes": attributes
+            })
+        })
+        .collect();
+    json!({"resourceSpans": [{
+        "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "agent"}}]},
+        "scopeSpans": [{"scope": {"name": "test"}, "spans": spans}]
+    }]})
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn otlp_spans_are_recorded_once_alongside_what_the_proxy_saw() {
+    let (provider, _) = fake_upstream(|_| {
+        http_response(
+            "200 OK",
+            &[("content-type", "application/json")],
+            &json!({"model": "gpt-4o-2024-08-06", "choices": [{"message": {"role": "assistant", "content": "hi"}}], "usage": {"prompt_tokens": 2000, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": 1000}}}).to_string(),
+        )
+    });
+    let harness = Harness::start(
+        vec![Route::new("openai", &format!("http://{provider}")).expect("route")],
+        1 << 20,
+    );
+    let started = lumen_trace_recorder::now_ms();
+    let (status, _, _) = harness.exchange(
+        "POST",
+        "/openai/v1/chat/completions",
+        &[("content-type", "application/json")],
+        br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert_eq!(status, 200);
+    let proxied = harness
+        .steps
+        .recv_timeout(Duration::from_secs(5))
+        .expect("proxied step");
+    assert_eq!(
+        proxied.cost_microdollars,
+        2_500 + 1_250 + 1_000,
+        "priced at list price"
+    );
+    let ended = lumen_trace_recorder::now_ms();
+
+    let chat = json!({
+        "gen_ai.operation.name": "chat", "gen_ai.request.model": "gpt-4o",
+        "gen_ai.response.model": "gpt-4o-2024-08-06",
+        "gen_ai.usage.input_tokens": 2000, "gen_ai.usage.output_tokens": 100
+    });
+    let tool_client = json!({"mcp.method.name": "tools/call", "gen_ai.tool.name": "forecast", "server.address": "localhost"});
+    let tool_server = json!({"mcp.method.name": "tools/call", "gen_ai.tool.name": "forecast"});
+    let export = otlp_json(&[
+        // The proxied call, seen by the SDK's instrumentation: a duplicate.
+        (
+            "chat gpt-4o",
+            3,
+            "00000000000000a1",
+            "",
+            started - 5,
+            ended + 5,
+            chat.clone(),
+        ),
+        // An MCP call reported by both client and server: one step.
+        (
+            "tools/call forecast",
+            3,
+            "00000000000000b1",
+            "00000000000000a0",
+            started + 10,
+            started + 40,
+            tool_client,
+        ),
+        (
+            "tools/call forecast",
+            2,
+            "00000000000000b2",
+            "00000000000000b1",
+            started + 12,
+            started + 38,
+            tool_server,
+        ),
+        // A call the proxy never saw.
+        (
+            "chat claude-haiku-4-5",
+            3,
+            "00000000000000c1",
+            "",
+            started + 50,
+            started + 90,
+            json!({
+                "gen_ai.operation.name": "chat", "gen_ai.request.model": "claude-haiku-4-5",
+                "gen_ai.usage.input_tokens": 1000, "gen_ai.usage.output_tokens": 1000
+            }),
+        ),
+        // An agent span: not a call.
+        (
+            "invoke_agent triage",
+            1,
+            "00000000000000d1",
+            "",
+            started - 10,
+            ended + 100,
+            json!({"gen_ai.operation.name": "invoke_agent"}),
+        ),
+    ]);
+    let (status, headers, body) = harness.exchange(
+        "POST",
+        "/v1/traces",
+        &[("content-type", "application/json")],
+        &export,
+    );
+    assert_eq!((status, body.as_slice()), (200, &b"{}"[..]));
+    assert_eq!(header(&headers, "content-type"), Some("application/json"));
+    // The exporter retries the same batch, gzip-compressed this time.
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&export).expect("gzip");
+    let (status, _, _) = harness.exchange(
+        "POST",
+        "/v1/traces",
+        &[
+            ("content-type", "application/json"),
+            ("content-encoding", "gzip"),
+        ],
+        &gz.finish().expect("gzip"),
+    );
+    assert_eq!(status, 200);
+
+    // Other signals are accepted and ignored; malformed exports are refused in their own encoding.
+    let (status, _, body) = harness.exchange(
+        "POST",
+        "/v1/metrics",
+        &[("content-type", "application/x-protobuf")],
+        b"",
+    );
+    assert_eq!((status, body.len()), (200, 0));
+    let (status, headers, body) = harness.exchange(
+        "POST",
+        "/v1/traces",
+        &[("content-type", "application/x-protobuf")],
+        &[0x0a, 0xff],
+    );
+    assert_eq!(status, 400);
+    assert_eq!(
+        header(&headers, "content-type"),
+        Some("application/x-protobuf")
+    );
+    assert!(String::from_utf8_lossy(&body).contains("ExportTraceServiceRequest"));
+    let (status, _, _) = harness.exchange(
+        "POST",
+        "/v1/traces",
+        &[("content-type", "text/plain")],
+        b"x",
+    );
+    assert_eq!(status, 415);
+
+    let mut written = Vec::new();
+    while let Ok(step) = harness.steps.recv_timeout(Duration::from_secs(2)) {
+        written.push(step.name);
+    }
+    assert_eq!(written, ["tools/call:forecast", "chat claude-haiku-4-5"]);
+
+    let archive = harness.stop();
+    let steps = &archive.export_runs().expect("export")[0].steps;
+    let shape: Vec<(StepKind, &str, &str, u64)> = steps
+        .iter()
+        .map(|s| {
+            (
+                s.kind,
+                s.name.as_str(),
+                s.model_or_server.as_str(),
+                s.cost_microdollars,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (
+                StepKind::LlmCompletion,
+                "POST /v1/chat/completions",
+                "gpt-4o",
+                4_750
+            ),
+            (
+                StepKind::McpToolCall,
+                "tools/call:forecast",
+                "mcp://localhost",
+                0
+            ),
+            (
+                StepKind::LlmCompletion,
+                "chat claude-haiku-4-5",
+                "claude-haiku-4-5",
+                1_000 + 5_000
+            ),
+        ],
+        "in start order"
+    );
 }
