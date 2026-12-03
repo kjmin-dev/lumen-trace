@@ -49,6 +49,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: mise run check:rust
 
+  python:
+    name: Python
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: python pipx:ruff
+      - run: mise run check:py
+
   gates:
     # Timing gates target dedicated Apple M-series hardware; shared runners are noisier, so this job reports
     # the numbers without blocking. The deterministic compression gate is enforced by `cargo test` above.
