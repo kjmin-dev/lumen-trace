@@ -1,7 +1,8 @@
-import { createChart } from '@lumen-ticks/core';
 import { toLumenTicksSeries, type TraceRun, type TraceStep } from '@lumen-trace/core';
-import { type DragEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { type DragEvent, lazy, Suspense, useMemo, useState } from 'react';
 import { DEMO_BUNDLE, type LoadedBundle, loadBundleFile } from './bundle-source.js';
+
+const LatencyChart = lazy(() => import('./LatencyChart.js'));
 
 function lineage(run: TraceRun): string {
   return run.parentRunId === null
@@ -15,7 +16,6 @@ export function App() {
   const [runId, setRunId] = useState<string | null>(null);
   const [forkStep, setForkStep] = useState<number>(0);
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
-  const chartHostRef = useRef<HTMLDivElement | null>(null);
 
   const runs = source.bundle.runs;
   const run: TraceRun | undefined = runs.find((r) => r.runId === runId) ?? runs[0];
@@ -40,26 +40,6 @@ export function App() {
     () => (projectedRun ? toLumenTicksSeries(projectedRun) : undefined),
     [projectedRun],
   );
-
-  useEffect(() => {
-    const el = chartHostRef.current;
-    if (!el || !series) return undefined;
-    // The chart sizes itself to its container (`autoSize`), so the container sets the height.
-    const chart = createChart(el, {
-      worker: false,
-      theme: 'dark',
-      accessibility: {
-        label: 'Step latency',
-        description: 'Wall time of each step in milliseconds; replayed steps take 1 ms.',
-      },
-    });
-    const latency = chart.addSeries('histogram');
-    latency.setData([...series.latencySeries]);
-    chart.timeScale().fitContent();
-    return () => {
-      chart.destroy();
-    };
-  }, [series]);
 
   function selectRun(next: TraceRun | undefined) {
     setRunId(next?.runId ?? null);
@@ -170,7 +150,9 @@ export function App() {
             steps &lt; {forkStep} replayed from cassette
           </span>
         </div>
-        <div ref={chartHostRef} className="h-52 w-full overflow-hidden rounded-lg" />
+        <Suspense fallback={<div className="h-52 w-full rounded-lg bg-zinc-950/40" />}>
+          {series ? <LatencyChart points={series.latencySeries} /> : null}
+        </Suspense>
       </section>
 
       <div className="grid gap-6 lg:grid-cols-2">

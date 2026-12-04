@@ -25,7 +25,29 @@ Exit criteria met. `crates/lumen-trace-cli/tests/live_recording.rs` runs in CI (
 - The agent initializes the MCP server, lists tools, streams an OpenAI completion, calls two tools (one answering out of order, with a notification in between), makes a JSON completion and an Anthropic streamed completion, and calls a route whose upstream is down.
 - The archive holds one run of 8 steps in order with streamed text, TTFT and token usage; the API key the agent sent reaches the provider but appears nowhere in the archive; `lumen-trace verify` passes; the proxy stops cleanly on SIGTERM.
 
-Known limits: cost is recorded as 0 (no price table yet); steps are numbered in the order calls finish, not start; the proxy serves HTTP/1.1 to clients (it speaks HTTP/2 upstream); `lumen-trace mcp` relays stdio servers only, and steps still in flight when it is killed are lost.
+The limits noted when milestone 2 closed have since been lifted:
+
+- Calls are priced from a table of provider list prices (`prices.json`, overridable with `--prices`); OpenRouter's reported cost is used as is.
+- A recorder that stops renumbers its run by start time, so steps appear in the order the agent made the calls.
+- `lumen-trace proxy --mcp-route NAME=URL` records Streamable HTTP MCP servers, session by session.
+- `lumen-trace mcp` forwards SIGTERM, SIGINT and SIGHUP to the server after closing its stdin, kills it after a 5 s grace period, and records requests left unanswered.
+- An archive opened while it is being recorded shows every step committed up to 250 ms before: the recorder checkpoints the write-ahead log whenever it goes idle.
+- The real OpenAI, Anthropic, Google Gen AI and MCP SDKs are recorded end to end in CI (`mise run check:e2e`, below).
+
+The proxy still serves HTTP/1.1 to clients (it speaks HTTP/2 upstream).
+
+## Milestone 3 status
+
+Exit criteria met. [`e2e/test/sdks.e2e.test.ts`](e2e/test/sdks.e2e.test.ts) runs in CI (`mise run check:e2e`) with the official SDKs against a local fake provider, in one agent session under one `run_id`:
+
+- `openai`, `@anthropic-ai/sdk` and `@google/genai` stream completions through `lumen-trace proxy`, plus a JSON completion, an embedding and an OpenRouter call that reports its own cost.
+- `@modelcontextprotocol/sdk` talks to a Streamable HTTP server through `--mcp-route` and to a stdio server through `lumen-trace mcp`.
+- OpenTelemetry's JSON and protobuf OTLP exporters send GenAI and MCP spans to the proxy's `/v1/traces`: spans for calls the proxy or the relay already recorded, a client and server span for the same MCP request, and spans for calls only the agent saw (a local tool, an embedding and a completion made elsewhere).
+- The archive holds one run of 13 steps in start order: every call exactly once (the four spans for calls already recorded add nothing), costs at list price, MCP requests in the shape a replay needs, and no API key or MCP session id.
+
+The `lumen_trace` Python package ([`python/`](python)) reads `.trace` archives with every payload verified, computes canonical JSON and both cassette keys exactly as Rust and TypeScript do (asserted against the shared golden file), and replays recordings with `ForkSession` and an order-independent `Cassette`; it uses only the standard library and runs in CI (`mise run check:py`).
+
+Known limits: GenAI content that instrumentation emits as OTLP log events rather than span attributes or span events is not recorded (`/v1/logs` is accepted and ignored); deduplicating a span against the proxy's record of the same call matches on kind, target, timing within 1 s and token counts, so two identical calls to one model that start and end within the same second may be recorded once; prices are list prices and leave out batch discounts and provider-specific surcharges beyond those in the table.
 
 ## Engine acceptance targets
 
@@ -37,4 +59,5 @@ Known limits: cost is recorded as 0 (no price table yet); steps are numbered in 
 | Concurrent recorders          | Three writers on separate connections appending to one run; proxy and MCP relay sharing a run                           | Contiguous step indices, no lost or duplicate steps, archive verifies                                           | Met in CI (`lumen-trace-format` concurrency test, `live_recording.rs`)                                                                                                                 |
 | Archive reading in TypeScript | `fixtures/sample.trace` (every codec, chunked payload, Unicode) and tampered copies of it                               | `readTraceArchive` equals `lumen-trace export` byte for byte; every tamper rejected                             | Met in CI (`packages/core/test/archive.test.ts`, `cli.rs` fixture test)                                                                                                                |
 | Cassette determinism          | Reordered JSON object keys in pre-fork requests                                                                         | Zero false divergences on key permutation; immediate `ReplayDivergenceError` on value mutation                  | Met in CI (`packages/core/test/cassette.test.ts`, `bundle.test.ts`), including runs exported from `.trace` archives                                                                    |
-| Cross-runtime canonical       | Shared golden file of numbers, key orders and escapes (`fixtures/canonical-json.json`)                                  | Rust and TypeScript produce identical canonical JSON and archive SHA-256 keys from the same wire bytes          | Met in CI (both test suites assert the same file)                                                                                                                                      |
+| Cross-runtime canonical       | Shared golden file of numbers, key orders and escapes (`fixtures/canonical-json.json`)                                  | Rust, TypeScript and Python produce identical canonical JSON and archive SHA-256 keys from the same wire bytes  | Met in CI (all three test suites assert the same file)                                                                                                                                 |
+| Span and proxy deduplication  | One agent session seen by the proxy, the MCP relay and OTLP exporters (JSON and protobuf) at once                       | Every call recorded once in one run; retried exports and client/server span pairs add nothing                   | Met in CI (`lumen-trace-recorder` proxy tests, `e2e/test/sdks.e2e.test.ts`)                                                                                                            |

@@ -37,6 +37,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+signal-hook.workspace = true
+
 [dev-dependencies]
 reqwest = { workspace = true, features = ["blocking", "json"] }
 rusqlite.workspace = true

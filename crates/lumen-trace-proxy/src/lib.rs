@@ -29,12 +29,22 @@ pub struct SseEvent {
     pub data: String,
 }
 
-/// Token counts a provider reports for one call. `input_tokens` counts every prompt token, cached or
-/// not, so the figure means the same for every provider.
+/// Token counts a provider reports for one call, normalized so each figure means the same for every
+/// provider:
+///
+/// - `input_tokens` counts every prompt token, cached or not; `cache_read_tokens` and
+///   `cache_write_tokens` are the parts of it read from or written to a prompt cache, and
+///   `cache_write_1h_tokens` the part of `cache_write_tokens` written with a one-hour lifetime.
+/// - `output_tokens` counts every generated token, reasoning included (Gemini reports thoughts apart).
+/// - `reported_cost_microdollars` is the cost the provider itself reports (OpenRouter's `usage.cost`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub cache_write_1h_tokens: Option<u64>,
+    pub reported_cost_microdollars: Option<u64>,
 }
 
 impl TokenUsage {
@@ -58,26 +68,64 @@ impl TokenUsage {
     }
 
     fn from_usage_object(u: &Value) -> Self {
-        let count = |key: &str| u.get(key).and_then(Value::as_u64);
-        let first = |keys: &[&str]| keys.iter().find_map(|key| count(key));
-        // Anthropic reports cache reads and writes beside `input_tokens`; OpenAI and Gemini fold them in.
-        let cached = count("cache_creation_input_tokens").unwrap_or(0)
-            + count("cache_read_input_tokens").unwrap_or(0);
-        Self {
-            input_tokens: first(&["prompt_tokens", "input_tokens", "promptTokenCount"])
-                .map(|n| n + cached),
-            output_tokens: first(&["completion_tokens", "output_tokens", "candidatesTokenCount"]),
+        let count = |pointer: &str| u.pointer(pointer).and_then(Value::as_u64);
+        let first = |pointers: &[&str]| pointers.iter().find_map(|p| count(p));
+        let mut usage = Self {
+            reported_cost_microdollars: u
+                .get("cost")
+                .and_then(Value::as_f64)
+                .filter(|cost| cost.is_finite() && *cost >= 0.0)
+                .map(|cost| (cost * 1e6).round() as u64),
+            ..Self::default()
+        };
+        if let Some(prompt) = count("/promptTokenCount") {
+            // Gemini: prompt, tool-use prompt, candidates and thoughts are disjoint parts of the total;
+            // cached content is part of the prompt.
+            usage.input_tokens = Some(prompt + count("/toolUsePromptTokenCount").unwrap_or(0));
+            usage.cache_read_tokens = count("/cachedContentTokenCount");
+        } else if u.get("cache_read_input_tokens").is_some()
+            || u.get("cache_creation_input_tokens").is_some()
+        {
+            // Anthropic reports cache reads and writes beside `input_tokens`, not inside it.
+            let read = count("/cache_read_input_tokens").unwrap_or(0);
+            let write = count("/cache_creation_input_tokens").unwrap_or(0);
+            usage.input_tokens = count("/input_tokens").map(|n| n + read + write);
+            usage.cache_read_tokens = Some(read);
+            usage.cache_write_tokens = Some(write);
+            usage.cache_write_1h_tokens = count("/cache_creation/ephemeral_1h_input_tokens");
+        } else {
+            // OpenAI Chat Completions and Responses fold cached tokens into the prompt count.
+            usage.input_tokens = first(&["/prompt_tokens", "/input_tokens"]);
+            usage.cache_read_tokens = first(&[
+                "/prompt_tokens_details/cached_tokens",
+                "/input_tokens_details/cached_tokens",
+            ]);
         }
+        usage.output_tokens = match count("/candidatesTokenCount") {
+            Some(candidates) => Some(candidates + count("/thoughtsTokenCount").unwrap_or(0)),
+            None => first(&["/completion_tokens", "/output_tokens"])
+                .or_else(|| count("/thoughtsTokenCount")),
+        };
+        usage
     }
 
     /// Takes every count `later` reports: streams repeat and refine counts (Anthropic sends a placeholder
     /// `output_tokens` in `message_start` and the final figure in `message_delta`).
     pub fn merge(&mut self, later: Self) {
-        if later.input_tokens.is_some() {
-            self.input_tokens = later.input_tokens;
-        }
-        if later.output_tokens.is_some() {
-            self.output_tokens = later.output_tokens;
+        for (mine, theirs) in [
+            (&mut self.input_tokens, later.input_tokens),
+            (&mut self.output_tokens, later.output_tokens),
+            (&mut self.cache_read_tokens, later.cache_read_tokens),
+            (&mut self.cache_write_tokens, later.cache_write_tokens),
+            (&mut self.cache_write_1h_tokens, later.cache_write_1h_tokens),
+            (
+                &mut self.reported_cost_microdollars,
+                later.reported_cost_microdollars,
+            ),
+        ] {
+            if theirs.is_some() {
+                *mine = theirs;
+            }
         }
     }
 }
@@ -173,6 +221,12 @@ impl SseStreamTap {
         self.buffer.drain(..consumed);
         self.scanned = self.buffer.len();
         outcome
+    }
+
+    /// Takes the events dispatched since the last call, for consumers that act on each event as it arrives
+    /// (an MCP response stream) rather than on the finished stream. Taken events are not in [`Self::finish`].
+    pub fn take_events(&mut self) -> Vec<SseEvent> {
+        std::mem::take(&mut self.events.events)
     }
 
     pub fn finish(self, finished_at_ms: i64) -> CompletedSseCapture {
@@ -291,9 +345,20 @@ pub struct CompletedMcpSpan {
 }
 
 struct PendingRpc {
+    rpc_id: Value,
     method: String,
     started_at_ms: i64,
     request: Value,
+}
+
+/// A request that was still waiting for its answer when the session ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnansweredMcpRequest {
+    pub rpc_id: Value,
+    pub initiator: RpcInitiator,
+    pub method: String,
+    pub started_at_ms: i64,
+    pub request: Value,
 }
 
 /// Correlates MCP JSON-RPC 2.0 requests with their responses in both directions across stdio or
@@ -333,6 +398,30 @@ impl McpTap {
         self.from_client.len() + self.from_server.len()
     }
 
+    /// Removes and returns every request still waiting for an answer, oldest first: what a session that is
+    /// ending leaves unanswered.
+    pub fn take_unanswered(&mut self) -> Vec<UnansweredMcpRequest> {
+        let mut unanswered: Vec<UnansweredMcpRequest> = [
+            (RpcInitiator::Client, std::mem::take(&mut self.from_client)),
+            (RpcInitiator::Server, std::mem::take(&mut self.from_server)),
+        ]
+        .into_iter()
+        .flat_map(|(initiator, pending)| {
+            pending.into_values().map(move |rpc| UnansweredMcpRequest {
+                rpc_id: rpc.rpc_id,
+                initiator,
+                method: rpc.method,
+                started_at_ms: rpc.started_at_ms,
+                request: rpc.request,
+            })
+        })
+        .collect();
+        unanswered.sort_by(|a, b| {
+            (a.started_at_ms, a.rpc_id.to_string()).cmp(&(b.started_at_ms, b.rpc_id.to_string()))
+        });
+        unanswered
+    }
+
     fn observe(
         &mut self,
         raw_json: &str,
@@ -368,6 +457,7 @@ impl McpTap {
                 sent_by_sender.insert(
                     id_key(&id),
                     PendingRpc {
+                        rpc_id: id,
                         method: method.to_owned(),
                         started_at_ms: timestamp_ms,
                         request: message,
@@ -635,6 +725,7 @@ mod tests {
             usage: TokenUsage {
                 input_tokens: Some(12),
                 output_tokens: Some(70),
+                ..TokenUsage::default()
             },
             writes: w.writes,
         }
@@ -699,6 +790,9 @@ mod tests {
             usage: TokenUsage {
                 input_tokens: Some(125),
                 output_tokens: Some(60),
+                cache_read_tokens: Some(100),
+                cache_write_tokens: Some(0),
+                ..TokenUsage::default()
             },
             writes: w.writes,
         }
@@ -957,29 +1051,117 @@ mod tests {
 
     #[test]
     fn usage_reads_every_provider_shape() {
-        let cases = [
+        let usage = |body: &str| TokenUsage::from_json(&serde_json::from_str(body).expect("json"));
+        let openai_chat = usage(
+            r#"{"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13,"prompt_tokens_details":{"cached_tokens":8},"completion_tokens_details":{"reasoning_tokens":2}}}"#,
+        );
+        assert_eq!(
+            openai_chat,
+            TokenUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(3),
+                cache_read_tokens: Some(8),
+                ..TokenUsage::default()
+            }
+        );
+        let responses = usage(
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens":9,"input_tokens_details":{"cached_tokens":4},"output_tokens":2}}}"#,
+        );
+        assert_eq!(
             (
-                r#"{"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}"#,
-                (Some(10), Some(3)),
+                responses.input_tokens,
+                responses.cache_read_tokens,
+                responses.output_tokens
             ),
+            (Some(9), Some(4), Some(2))
+        );
+        let anthropic = usage(
+            r#"{"usage":{"input_tokens":7,"cache_creation_input_tokens":5,"cache_read_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":3},"output_tokens":2}}"#,
+        );
+        assert_eq!(
+            anthropic,
+            TokenUsage {
+                input_tokens: Some(32),
+                output_tokens: Some(2),
+                cache_read_tokens: Some(20),
+                cache_write_tokens: Some(5),
+                cache_write_1h_tokens: Some(3),
+                reported_cost_microdollars: None,
+            }
+        );
+        let gemini = usage(
+            r#"{"usageMetadata":{"promptTokenCount":40,"cachedContentTokenCount":30,"toolUsePromptTokenCount":5,"candidatesTokenCount":6,"thoughtsTokenCount":10,"totalTokenCount":61}}"#,
+        );
+        assert_eq!(
             (
-                r#"{"usage":{"input_tokens":7,"cache_creation_input_tokens":5,"output_tokens":2}}"#,
-                (Some(12), Some(2)),
+                gemini.input_tokens,
+                gemini.cache_read_tokens,
+                gemini.output_tokens
             ),
+            (Some(45), Some(30), Some(16)),
+            "input and output add up to totalTokenCount"
+        );
+        let openrouter =
+            usage(r#"{"usage":{"prompt_tokens":10,"completion_tokens":3,"cost":0.0001234}}"#);
+        assert_eq!(openrouter.reported_cost_microdollars, Some(123));
+        assert_eq!(
+            usage(r#"{"usage":null,"choices":[]}"#),
+            TokenUsage::default()
+        );
+
+        // Anthropic streams: the start carries input and cache counts, the delta the final output count.
+        let mut streamed = usage(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":25,"cache_read_input_tokens":100,"output_tokens":1}}}"#,
+        );
+        streamed.merge(usage(
+            r#"{"type":"message_delta","usage":{"output_tokens":60}}"#,
+        ));
+        assert_eq!(
             (
-                r#"{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":6}}"#,
-                (Some(4), Some(6)),
+                streamed.input_tokens,
+                streamed.cache_read_tokens,
+                streamed.output_tokens
             ),
-            (r#"{"usage":null,"choices":[]}"#, (None, None)),
-        ];
-        for (body, (input, output)) in cases {
-            let usage = TokenUsage::from_json(&serde_json::from_str(body).expect("json"));
-            assert_eq!(
-                (usage.input_tokens, usage.output_tokens),
-                (input, output),
-                "{body}"
-            );
-        }
+            (Some(125), Some(100), Some(60))
+        );
+    }
+
+    #[test]
+    fn sse_events_can_be_taken_as_they_dispatch() {
+        let mut tap = SseStreamTap::new(0);
+        tap.push_chunk(b"data: {\"a\":1}\n\ndata: {\"b\"", 1)
+            .expect("read");
+        let first = tap.take_events();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].data, r#"{"a":1}"#);
+        assert_eq!(tap.take_events(), Vec::<SseEvent>::new());
+        tap.push_chunk(b":2}\n\n", 2).expect("read");
+        assert_eq!(tap.take_events()[0].data, r#"{"b":2}"#);
+        assert_eq!(tap.finish(3).events, Vec::<SseEvent>::new());
+    }
+
+    #[test]
+    fn unanswered_requests_are_handed_back_oldest_first() {
+        let mut tap = McpTap::new();
+        tap.observe_client_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call"}"#, 20)
+            .expect("req");
+        tap.observe_client_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, 10)
+            .expect("req");
+        tap.observe_server_message(r#"{"jsonrpc":"2.0","id":"s","method":"roots/list"}"#, 15)
+            .expect("req");
+        let unanswered = tap.take_unanswered();
+        assert_eq!(
+            unanswered
+                .iter()
+                .map(|u| (u.method.as_str(), u.initiator, u.rpc_id.clone()))
+                .collect::<Vec<_>>(),
+            [
+                ("tools/list", RpcInitiator::Client, Value::from(1)),
+                ("roots/list", RpcInitiator::Server, Value::from("s")),
+                ("tools/call", RpcInitiator::Client, Value::from(2)),
+            ]
+        );
+        assert_eq!(tap.in_flight_count(), 0);
     }
 
     #[test]

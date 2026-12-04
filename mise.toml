@@ -6,6 +6,9 @@ pnpm = "12.19.0"
 rust = { version = "1.100.0", components = "rustfmt,clippy" }
 actionlint = "1.7.12"
 shellcheck = "0.11.0"
+python = "3.15.2"
+# From PyPI: the wheel needs no attestation lookup.
+"pipx:ruff" = "0.17.6"
 
 [tasks.install]
 description = "Install JavaScript workspace dependencies"
@@ -16,13 +19,20 @@ sources = [
   "pnpm-workspace.yaml",
   "packages/*/package.json",
   "apps/*/package.json",
+  "e2e/package.json",
 ]
 outputs = { auto = true }
 
 [tasks.fmt]
 description = "Format Rust and TypeScript sources"
 depends = ["install"]
-run = ["cargo fmt --all", "pnpm exec oxlint --fix", "pnpm exec oxfmt"]
+run = [
+  "cargo fmt --all",
+  "pnpm exec oxlint --fix",
+  "pnpm exec oxfmt",
+  "ruff check --fix python",
+  "ruff format python",
+]
 
 [tasks."check:docs"]
 description = "Verify relative Markdown links and heading anchors"
@@ -52,6 +62,24 @@ run = [
   "cargo test --workspace --all-features",
 ]
 
+[tasks."check:py"]
+description = "Lint, format-check and test the Python package against the shared fixtures"
+env = { PYTHONPATH = "python/src", PYTHONDONTWRITEBYTECODE = "1" }
+run = [
+  "ruff format --check python",
+  "ruff check python",
+  "python -W error -m unittest discover --start-directory python/tests --top-level-directory python/tests",
+]
+
+[tasks."check:e2e"]
+description = "Record real SDKs (OpenAI, Anthropic, Gemini, MCP, OpenTelemetry) through lumen-trace into one run"
+depends = ["install"]
+run = [
+  "cargo build -p lumen-trace",
+  "pnpm --filter @lumen-trace/core run build",
+  "pnpm --filter @lumen-trace/e2e run test",
+]
+
 [tasks.gates]
 description = "Run the timing and size gates in docs/design.md (release build; targets are for Apple M-series)"
 depends = ["install"]
@@ -63,4 +91,4 @@ run = [
 
 [tasks.check]
 description = "Run every check enforced in CI"
-depends = ["check:docs", "check:workflows", "check:js", "check:rust"]
+depends = ["check:docs", "check:workflows", "check:js", "check:rust", "check:py", "check:e2e"]

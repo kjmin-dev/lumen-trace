@@ -14,3 +14,5 @@
 *.trace-shm
 .DS_Store
 coverage/
+__pycache__/
+*.egg-info/

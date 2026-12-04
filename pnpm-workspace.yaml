@@ -1,6 +1,10 @@
 packages:
   - packages/*
   - apps/*
+  - e2e
+
+allowBuilds:
+  protobufjs: false
 
 catalog:
   '@lumen-ticks/core': ^0.1.0

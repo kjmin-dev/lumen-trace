@@ -375,6 +375,8 @@ fn an_unmodified_agent_session_is_recorded_into_one_run() {
 
     // Two concurrent tool calls; the server answers the second first.
     mcp.send(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "src/lib.rs", "delay_ms": 150}, "_meta": {"progressToken": 3}}}));
+    // Start times have millisecond resolution; calls started in the same one keep completion order.
+    thread::sleep(Duration::from_millis(5));
     mcp.send(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "README.md", "delay_ms": 0}}}));
     let first = mcp.next_response();
     let second = mcp.next_response();
@@ -556,20 +558,22 @@ fn an_unmodified_agent_session_is_recorded_into_one_run() {
         stream.duration_ms
     );
 
-    // Tool calls are recorded in completion order, without JSON-RPC ids or `_meta`.
+    // Tool calls are written as they complete and renumbered in start order when the recorders stop;
+    // neither JSON-RPC ids nor `_meta` are recorded.
     assert_eq!(
         steps[3].request,
-        json!({"method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "README.md", "delay_ms": 0}}})
+        json!({"method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "src/lib.rs", "delay_ms": 150}}})
+    );
+    assert!(steps[3].duration_ms >= 150, "{}", steps[3].duration_ms);
+    assert_eq!(
+        steps[3].response["result"]["content"][0]["text"],
+        "contents of src/lib.rs"
     );
     assert_eq!(
         steps[4].request["params"],
-        json!({"name": "read_file", "arguments": {"path": "src/lib.rs", "delay_ms": 150}})
+        json!({"name": "read_file", "arguments": {"path": "README.md", "delay_ms": 0}})
     );
-    assert!(steps[4].duration_ms >= 150, "{}", steps[4].duration_ms);
-    assert_eq!(
-        steps[4].response["result"]["content"][0]["text"],
-        "contents of src/lib.rs"
-    );
+    assert!(steps[3].started_at_ms <= steps[4].started_at_ms);
 
     assert_eq!(steps[5].response["body"], chat_completion());
     assert_eq!(steps[5].ttft_ms, None);

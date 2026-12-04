@@ -1,0 +1,29 @@
+{
+  "name": "@lumen-trace/e2e",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Real SDKs recorded through lumen-trace proxy, lumen-trace mcp and the OTLP receiver into one run.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run --config vitest.config.ts",
+    "typecheck": "tsrs --noEmit"
+  },
+  "devDependencies": {
+    "@anthropic-ai/sdk": "1.16.0",
+    "@google/genai": "3.6.1",
+    "@lumen-trace/core": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/exporter-trace-otlp-http": "0.301.2",
+    "@opentelemetry/exporter-trace-otlp-proto": "0.301.2",
+    "@opentelemetry/resources": "3.1.1",
+    "@opentelemetry/sdk-trace": "3.1.1",
+    "@types/node": "catalog:",
+    "openai": "7.66.0",
+    "tsrs": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "zod": "4.6.7"
+  }
+}

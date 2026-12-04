@@ -4,7 +4,9 @@ export type StepKind =
   | 'mcp_resource_read'
   | 'mcp_request'
   | 'subagent_spawn'
-  | 'system_checkpoint';
+  | 'system_checkpoint'
+  | 'tool_call'
+  | 'embedding';
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue =
