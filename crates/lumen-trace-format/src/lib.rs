@@ -1281,13 +1281,17 @@ impl TraceArchive {
 
     /// Checks what steps and runs say about each other, which no payload digest covers.
     fn verify_structure(&self) -> Result<(), TraceFormatError> {
+        // Indexes are unique in a run, so as many as the highest tells are all of them.
         let gap = self
             .conn
             .prepare(
                 "SELECT run_id, step_index, expected FROM (
                      SELECT run_id, step_index,
                             ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY step_index) - 1 AS expected
-                     FROM steps)
+                     FROM steps
+                     WHERE run_id IN (
+                         SELECT run_id FROM steps GROUP BY run_id
+                         HAVING MIN(step_index) <> 0 OR MAX(step_index) <> COUNT(*) - 1))
                  WHERE step_index <> expected LIMIT 1",
             )?
             .query_row([], |r| {
