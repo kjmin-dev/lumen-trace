@@ -8,8 +8,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use lumen_trace_format::{RunMetadata, StepKind, StoredStep, TraceArchive};
+use lumen_trace_format::{Redactor, RunMetadata, StepKind, StoredStep, TraceArchive};
 use lumen_trace_recorder::proxy::{self, ProxyConfig, Route};
+use lumen_trace_recorder::replay::{self, Cassette};
 use lumen_trace_recorder::{RecordOutcome, Recorder};
 use serde_json::{Value, json};
 
@@ -550,6 +551,67 @@ fn a_recorded_request_keeps_the_key_order_it_was_sent_with() {
     let archive = harness.stop();
     let step = &archive.export_runs().expect("export")[0].steps[0];
     assert_eq!(step.request.to_string(), sent);
+}
+
+/// A credential in a prompt reaches the provider, since the agent sent it, but not the archive. A replay takes it
+/// out of the call before looking for it.
+#[test]
+fn credentials_in_payloads_are_left_out_of_the_archive() {
+    let secret = format!("sk-ant-api03-{}", "a1B2".repeat(20));
+    let sent =
+        format!(r#"{{"model":"m","messages":[{{"role":"user","content":"KEY={secret}"}}]}}"#);
+    let echoed = format!(r#"{{"content":[{{"type":"text","text":"{secret}"}}]}}"#);
+    let answer = echoed.clone();
+    let (provider, seen) = fake_upstream(move |_| http_response("200 OK", &[], &answer));
+    let harness = Harness::start(
+        vec![Route::new("anthropic", &format!("http://{provider}")).expect("route")],
+        1 << 20,
+    );
+    let call = || harness.exchange("POST", "/anthropic/v1/messages", &[], sent.as_bytes());
+    assert_eq!(call().2, echoed.as_bytes());
+    call();
+    let forwarded = seen
+        .recv_timeout(Duration::from_secs(5))
+        .expect("forwarded");
+    assert_eq!(forwarded.body, sent.as_bytes());
+    for _ in 0..2 {
+        harness
+            .steps
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recorded");
+    }
+    let notices: Vec<String> = harness.notices.try_iter().collect();
+    assert_eq!(notices.len(), 1, "told once: {notices:?}");
+    assert!(notices[0].contains("anthropic-key") && !notices[0].contains(&secret));
+
+    let archive = harness.stop();
+    let exported = String::from_utf8(archive.export_bundle().expect("export")).expect("text");
+    assert!(!exported.contains(&secret));
+    assert!(exported.contains("KEY=[redacted:anthropic-key]"));
+    archive.verify_integrity().expect("verifies");
+
+    let cassette = Cassette::new(archive, "run", Redactor::known()).expect("cassette");
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = runtime.spawn(replay::serve(listener, cassette, Box::new(|_| {}), async {
+        let _ = stopped.await;
+    }));
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    write!(
+        stream,
+        "POST /anthropic/v1/messages HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{sent}",
+        sent.len()
+    )
+    .expect("send");
+    let (status, _, _) = read_response(&mut BufReader::new(stream));
+    assert_eq!(status, 200, "found although its secret is gone");
+    stop.send(()).expect("running");
+    let report = runtime.block_on(served).expect("task").expect("served");
+    assert_eq!((report.replayed, report.missed, report.unplayed), (1, 0, 1));
 }
 
 #[test]

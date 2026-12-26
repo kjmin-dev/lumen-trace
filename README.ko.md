@@ -12,17 +12,17 @@ Lumen Trace는 LLM 스트리밍 엔드포인트(OpenAI, Anthropic, Gemini, OpenR
 
 ## 구성
 
-| 경로                          | 스택                                               | 역할                                                                                                                                       |
-| ----------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `crates/lumen-trace-format`   | Rust 1.100, SQLite WAL, SHA-256, Deflate           | `.trace` 단일 파일 포맷, 중복 제거 압축 블롭 보트, 정규화 카세트 해시, 분기 계보 관리                                                      |
-| `crates/lumen-trace-proxy`    | Rust 1.100                                         | 임의 청크 경계에 안전한 SSE 이벤트 파서(토큰 타이밍·사용량) 및 양방향 MCP JSON-RPC 2.0 상관관계 분석기                                     |
-| `crates/lumen-trace-recorder` | Rust 1.100, Tokio, hyper, reqwest (rustls), prost  | 실시간 기록: HTTP/SSE·MCP 패스스루 프록시, OTLP 스팬 수신기, stdio MCP 릴레이, 실시간 분기 데몬, 정가 기반 비용 계산, 아카이브 기록 스레드 |
-| `crates/lumen-trace-cli`      | Rust 1.100, Clap                                   | `lumen-trace` 단일 바이너리 (`proxy`, `mcp`, `serve`, `replay`, `demo`, `inspect`, `verify`, `fork`, `export`, `import`)                   |
-| `crates/lumen-trace-gates`    | Rust 1.100                                         | 설계 문서의 측정 게이트를 재현하는 워크로드와 실행기                                                                                       |
-| `packages/core`               | TypeScript 7.1 (`tsrs`)                            | `@lumen-trace/core` 결정론적 `ForkSession` 리플레이 엔진, `.trace` 리더 및 `@lumen-ticks/core`·`@lumen-timeline/core` 어댑터               |
-| `apps/console`                | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 스텝 워터폴, 페이로드 검증, 스텝 수정·분기 실행과 결과 비교를 제공하는 Flight Deck 웹 콘솔                                                 |
-| `python`                      | Python 3.10+, 표준 라이브러리만 사용               | `lumen_trace`: `.trace` 리더, 정규화 JSON·카세트 키, `ForkSession`·`Cassette` 재생                                                         |
-| `e2e`                         | TypeScript, 공식 SDK, OpenTelemetry                | 실제 OpenAI·Anthropic·Google Gen AI·MCP·OTLP 클라이언트로 한 에이전트 세션을 하나의 run에 기록하는 종단 간 테스트                          |
+| 경로                          | 스택                                               | 역할                                                                                                                                                        |
+| ----------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/lumen-trace-format`   | Rust 1.100, SQLite WAL, SHA-256, Deflate           | `.trace` 단일 파일 포맷, 중복 제거 압축 블롭 보트, 정규화 카세트 해시, 분기 계보 관리                                                                       |
+| `crates/lumen-trace-proxy`    | Rust 1.100                                         | 임의 청크 경계에 안전한 SSE 이벤트 파서(토큰 타이밍·사용량) 및 양방향 MCP JSON-RPC 2.0 상관관계 분석기                                                      |
+| `crates/lumen-trace-recorder` | Rust 1.100, Tokio, hyper, reqwest (rustls), prost  | 실시간 기록: HTTP/SSE·MCP 패스스루 프록시, OTLP 스팬 수신기, stdio MCP 릴레이, 실시간 분기 데몬, 정가 기반 비용 계산, 아카이브 기록 스레드                  |
+| `crates/lumen-trace-cli`      | Rust 1.100, Clap                                   | `lumen-trace` 단일 바이너리 (`proxy`, `mcp`, `serve`, `replay`, `demo`, `inspect`, `verify`, `fork`, `export`, `import`, `show`, `diff`, `prune`, `redact`) |
+| `crates/lumen-trace-gates`    | Rust 1.100                                         | 설계 문서의 측정 게이트를 재현하는 워크로드와 실행기                                                                                                        |
+| `packages/core`               | TypeScript 7.1 (`tsrs`)                            | `@lumen-trace/core` 결정론적 `ForkSession` 리플레이 엔진, `.trace` 리더 및 `@lumen-ticks/core`·`@lumen-timeline/core` 어댑터                                |
+| `apps/console`                | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 스텝 워터폴, 페이로드 검증, 스텝 수정·분기 실행과 결과 비교를 제공하는 Flight Deck 웹 콘솔                                                                  |
+| `python`                      | Python 3.10+, 표준 라이브러리만 사용               | `lumen_trace`: `.trace` 리더, 정규화 JSON·카세트 키, `ForkSession`·`Cassette` 재생                                                                          |
+| `e2e`                         | TypeScript, 공식 SDK, OpenTelemetry                | 실제 OpenAI·Anthropic·Google Gen AI·MCP·OTLP 클라이언트로 한 에이전트 세션을 하나의 run에 기록하는 종단 간 테스트                                           |
 
 ## 시작하기
 
@@ -87,6 +87,18 @@ MCP 클라이언트 설정에서 각 stdio MCP 서버 명령을 감싸면 같은
 ```
 
 `LUMEN_TRACE_ARCHIVE`, `LUMEN_TRACE_RUN_ID`, `LUMEN_TRACE_AGENT` 환경 변수로도 같은 옵션을 지정할 수 있습니다. 프록시는 Ctrl-C로 종료하며, 진행 중인 호출이 끝나기를 기다린 뒤(한 번 더 누르면 바로 끊음) 기록된 스텝을 모두 쓰고 run의 스텝을 호출 시작 순서로 번호 매긴 뒤 종료합니다. `lumen-trace mcp`는 클라이언트의 종료 절차를 서버에 그대로 전달하고, 응답받지 못한 요청도 기록합니다. 기록 중인 아카이브도 콘솔에서 열 수 있습니다.
+
+프롬프트나 도구 결과에 들어 있는 잘 알려진 서비스의 키와 토큰은 `[redacted:KIND]`로 바꿔 저장합니다. 공급자에게 보내는 내용은 바뀌지 않습니다. `--redact REGEX`와 `--redact-field NAME`으로 직접 추가하고, `--no-redact`로 끌 수 있습니다. 그 밖의 비밀 값은 그대로 저장되므로 아카이브를 공유하기 전에 확인하세요.
+
+## 아카이브 다루기
+
+```sh
+lumen-trace show session.trace --run-id run-1            # 스텝을 한 줄씩 표시
+lumen-trace show session.trace --run-id run-1 --step 4   # 스텝 하나를 JSON으로 전부 표시
+lumen-trace diff session.trace run-1 run-2               # 추가·삭제·변경된 호출 비교
+lumen-trace prune session.trace --older-than-days 30     # 삭제 대상만 표시, --yes를 주면 삭제
+lumen-trace redact session.trace clean.trace             # 공유용으로 자격 증명을 뺀 사본 생성
+```
 
 ## 스텝을 수정해 실제로 분기 실행하기
 

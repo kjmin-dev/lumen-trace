@@ -25,6 +25,7 @@ hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server-graceful"] }
 nix = { version = "0.32.0", default-features = false, features = ["signal"] }
 prost = "0.14.6"
+regex = "1.12"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
 rusqlite = { version = "0.38.0", features = ["backup", "bundled"] }
 ruzstd = "0.9.1"

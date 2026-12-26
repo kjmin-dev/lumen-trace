@@ -16,7 +16,8 @@ use http::{HeaderValue, Method, StatusCode, header};
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use hyper::{Request, Response};
 use lumen_trace_format::{
-    StepKind, StepOutcome, StoredStep, TraceArchive, TraceFormatError, compute_cassette_key,
+    Redactor, StepKind, StepOutcome, StoredStep, TraceArchive, TraceFormatError,
+    compute_cassette_key,
 };
 use lumen_trace_proxy::RpcInitiator;
 use serde_json::{Map, Value, json};
@@ -58,6 +59,7 @@ struct Recording {
 /// The calls of one run that no call has played yet.
 pub struct Cassette {
     archive: TraceArchive,
+    redactor: Redactor,
     recordings: Vec<Option<Recording>>,
     by_key: HashMap<String, VecDeque<usize>>,
 }
@@ -65,7 +67,12 @@ pub struct Cassette {
 impl Cassette {
     /// The calls of `run_id` a client can make over HTTP: model calls the proxy recorded, and MCP requests
     /// by the client. Tools an agent runs itself, and calls known only from spans, are not among them.
-    pub fn new(archive: TraceArchive, run_id: &str) -> Result<Self, TraceFormatError> {
+    /// Secrets that `redactor` left out of the recording are left out of calls before they are looked up.
+    pub fn new(
+        archive: TraceArchive,
+        run_id: &str,
+        redactor: Redactor,
+    ) -> Result<Self, TraceFormatError> {
         let mut recordings = Vec::new();
         let mut by_key: HashMap<String, VecDeque<usize>> = HashMap::new();
         for step in archive.list_steps(run_id)? {
@@ -91,6 +98,7 @@ impl Cassette {
         }
         Ok(Self {
             archive,
+            redactor,
             recordings,
             by_key,
         })
@@ -109,7 +117,14 @@ impl Cassette {
         target: &str,
         request: &Value,
     ) -> Result<(u32, Value), String> {
-        let key = compute_cassette_key(kind, target, request);
+        let mut key = compute_cassette_key(kind, target, request);
+        // What was recorded without leaving secrets out is found as it was sent.
+        let (mut stored_name, mut stored_request) = (name.to_owned(), request.clone());
+        if !self.by_key.contains_key(&key) {
+            self.redactor.redact_name(&mut stored_name);
+            self.redactor.redact_request(&mut stored_request);
+            key = compute_cassette_key(kind, target, &stored_request);
+        }
         while let Some(idx) = self.by_key.get_mut(&key).and_then(VecDeque::pop_front) {
             let Some(recording) = self.recordings[idx].take() else {
                 continue;
@@ -126,7 +141,7 @@ impl Cassette {
             }
             return Ok((recording.step_index, response));
         }
-        Err(self.explain(kind, name, target, request))
+        Err(self.explain(kind, &stored_name, target, &stored_request))
     }
 
     /// The answer to any `initialize` of an MCP server. Its request names the client's version, which may

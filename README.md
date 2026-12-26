@@ -17,7 +17,7 @@ Lumen Trace sits transparently across LLM streaming endpoints (OpenAI, Anthropic
 | `crates/lumen-trace-format`   | Rust 1.100, SQLite WAL, SHA-256, Deflate           | Portable `.trace` archive format, content-addressed blob store, canonical JSON cassette keys, and fork lineage                                                    |
 | `crates/lumen-trace-proxy`    | Rust 1.100                                         | Chunk-boundary-safe SSE event parser with token timing and usage, and bidirectional MCP JSON-RPC 2.0 correlator                                                   |
 | `crates/lumen-trace-recorder` | Rust 1.100, Tokio, hyper, reqwest (rustls), prost  | Live recording: the HTTP/SSE and MCP pass-through proxy, the OTLP span receiver, the stdio MCP relay, the live-fork daemon, list-price costing, the writer thread |
-| `crates/lumen-trace-cli`      | Rust 1.100, Clap                                   | `lumen-trace` binary (`proxy`, `mcp`, `serve`, `replay`, `demo`, `inspect`, `verify`, `fork`, `export`, `import`)                                                 |
+| `crates/lumen-trace-cli`      | Rust 1.100, Clap                                   | `lumen-trace` binary (`proxy`, `mcp`, `serve`, `replay`, `demo`, `inspect`, `verify`, `fork`, `export`, `import`, `show`, `diff`, `prune`, `redact`)              |
 | `crates/lumen-trace-gates`    | Rust 1.100                                         | Reproducible workloads and runner for the measurement gates in the design doc                                                                                     |
 | `packages/core`               | TypeScript 7.1 (`tsrs`)                            | `@lumen-trace/core` deterministic `ForkSession` cassette replayer, `.trace` reader, fork comparison, and `@lumen-ticks/core` / `@lumen-timeline/core` adapters    |
 | `apps/console`                | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Flight Deck web inspector for step waterfalls, payload inspection, editing and forking a step live, and comparing the result                                      |
@@ -89,6 +89,18 @@ Wrap each stdio MCP server in the client's configuration so its requests land in
 ```
 
 `LUMEN_TRACE_ARCHIVE`, `LUMEN_TRACE_RUN_ID` and `LUMEN_TRACE_AGENT` set the same options from the environment. Stop the proxy with Ctrl-C; it lets calls in flight finish (press it again to cut them off), writes every recorded step before it exits and numbers the run's steps in the order the calls started. `lumen-trace mcp` passes the client's shutdown on to the server and records requests left unanswered. An archive can be opened in the console while it is still being recorded.
+
+Keys and tokens of well-known services that show up in prompts or tool results are stored as `[redacted:KIND]`; what goes to the provider is unchanged. `--redact REGEX` and `--redact-field NAME` add your own, `--no-redact` turns it off. Other secrets are stored as they are, so look before you share an archive.
+
+## Work with archives
+
+```sh
+lumen-trace show session.trace --run-id run-1            # its steps, one line each
+lumen-trace show session.trace --run-id run-1 --step 4   # one step whole, as JSON
+lumen-trace diff session.trace run-1 run-2               # calls added, removed or changed
+lumen-trace prune session.trace --older-than-days 30     # says what it would delete; --yes does it
+lumen-trace redact session.trace clean.trace             # a copy without credentials, to share
+```
 
 Run the measurement gates (release build; targets are for Apple M-series):
 

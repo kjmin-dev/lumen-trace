@@ -17,9 +17,13 @@ use thiserror::Error;
 mod chunking;
 mod import;
 mod prefix;
+mod prune;
+mod redact;
 mod spans;
 
 use prefix::PrefixHasher;
+pub use prune::Pruned;
+pub use redact::Redactor;
 use spans::SpanReader;
 
 /// Version 2 added the `chunks` table and the `chunked` blob codec. Opening a version 1 archive upgrades
@@ -113,6 +117,10 @@ pub enum TraceFormatError {
     NotAnArchive(PathBuf),
     #[error("not a bundle that can be imported: {0}")]
     InvalidBundle(String),
+    #[error("another process has the archive open; stop it first")]
+    ArchiveInUse,
+    #[error("run `{run_id}` has the fork `{fork}`, which cannot stay without it")]
+    RunHasForks { run_id: String, fork: String },
     #[error("run `{0}` does not exist")]
     MissingRun(String),
     #[error("run `{run_id}` has {steps} steps, so it cannot be forked at step {fork_step_index}")]
@@ -1690,7 +1698,7 @@ impl TraceArchive {
     }
 
     /// The verified bytes of a payload, checked to be JSON.
-    fn json_payload(&self, digest: &str) -> Result<Vec<u8>, TraceFormatError> {
+    pub fn json_payload(&self, digest: &str) -> Result<Vec<u8>, TraceFormatError> {
         let raw = self
             .get_blob(digest)?
             .ok_or_else(|| TraceFormatError::CorruptBlob {
