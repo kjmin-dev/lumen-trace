@@ -426,7 +426,11 @@ fn an_exported_bundle_can_be_imported_into_another_archive() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = demo_archive(dir.path());
     let bundle = dir.path().join("bundle.json").display().to_string();
-    assert!(lumen_trace(&["export", &path, "-o", &bundle]).status.success());
+    assert!(
+        lumen_trace(&["export", &path, "-o", &bundle])
+            .status
+            .success()
+    );
     let copy = dir.path().join("copy.trace").display().to_string();
     let out = lumen_trace(&["import", &copy, &bundle]);
     assert!(out.status.success(), "{out:?}");
@@ -445,7 +449,10 @@ fn replay_needs_a_run_with_calls_to_answer() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = demo_archive(dir.path());
     for (args, reason) in [
-        (vec!["replay", &path], "choose a run with --run-id: run_01jdx9root"),
+        (
+            vec!["replay", &path],
+            "choose a run with --run-id: run_01jdx9root",
+        ),
         (vec!["replay", &path, "--run-id", "x"], "no run `x`"),
         (vec!["replay", "nowhere.trace"], "no archive at"),
     ] {
