@@ -64,6 +64,13 @@ pub(crate) struct McpSession {
     recorder: Option<RecorderHandle>,
 }
 
+/// A session nobody finished, such as one whose client hung up, still records what it leaves unanswered.
+impl Drop for McpSession {
+    fn drop(&mut self) {
+        self.finish(now_ms());
+    }
+}
+
 impl McpSession {
     pub(crate) fn new(
         server_name: Option<String>,
@@ -107,6 +114,22 @@ impl McpSession {
         }
     }
 
+    /// Records the client's requests in the message `sent` that are still waiting for an answer with
+    /// `response`, because the exchange that carried them ended at `ended_at_ms` and cannot bring one.
+    pub(crate) fn fail_requests(&mut self, sent: &str, response: &Value, ended_at_ms: i64) {
+        let Some(recorder) = &self.recorder else {
+            return;
+        };
+        for request in self.tap.take_requests_of(sent) {
+            recorder.record(unanswered_step_for(
+                &request,
+                &self.server_name,
+                ended_at_ms,
+                response.clone(),
+            ));
+        }
+    }
+
     /// Ends the session at `ended_at_ms`: records every request still waiting for an answer and stops
     /// recording. Returns how many there were.
     pub(crate) fn finish(&mut self, ended_at_ms: i64) -> usize {
@@ -118,6 +141,7 @@ impl McpSession {
                     &request,
                     &self.server_name,
                     ended_at_ms,
+                    json!({ "unanswered": true }),
                 ));
             }
         }
@@ -329,7 +353,7 @@ pub(crate) fn describe_request(
 ) -> (StepKind, String, Value) {
     let mut params = params.cloned();
     if let Some(Value::Object(fields)) = params.as_mut() {
-        fields.remove("_meta");
+        fields.shift_remove("_meta");
     }
     let target = |key: &str| {
         params
@@ -378,9 +402,15 @@ fn mcp_step(
 }
 
 /// The step a completed request becomes: the request as [`describe_request`] records it, and the
-/// response's `result` or `error`.
+/// response's `result` or `error`, or `{"cancelled": true}` with the reason given, if any.
 pub(crate) fn step_for(span: &CompletedMcpSpan, server_name: &str) -> StepInput {
     let mut response = Map::new();
+    if span.cancelled {
+        response.insert("cancelled".to_owned(), Value::Bool(true));
+        if let Some(reason) = span.response.pointer("/params/reason") {
+            response.insert("reason".to_owned(), reason.clone());
+        }
+    }
     for key in ["result", "error"] {
         if let Some(value) = span.response.get(key) {
             response.insert(key.to_owned(), value.clone());
@@ -395,12 +425,12 @@ pub(crate) fn step_for(span: &CompletedMcpSpan, server_name: &str) -> StepInput 
     )
 }
 
-/// The step a request still waiting when its session ended at `ended_at_ms` becomes; its response is
-/// `{"unanswered": true}`.
+/// The step a request becomes when it can no longer be answered as of `ended_at_ms`; `response` says why.
 fn unanswered_step_for(
     request: &UnansweredMcpRequest,
     server_name: &str,
     ended_at_ms: i64,
+    response: Value,
 ) -> StepInput {
     mcp_step(
         describe_request(
@@ -411,7 +441,7 @@ fn unanswered_step_for(
         server_name,
         request.started_at_ms,
         u32::try_from(ended_at_ms.saturating_sub(request.started_at_ms)).unwrap_or(u32::MAX),
-        json!({ "unanswered": true }),
+        response,
     )
 }
 
@@ -434,6 +464,7 @@ mod tests {
             started_at_ms: 10,
             duration_ms: 5,
             is_error: response.get("error").is_some(),
+            cancelled: false,
             request,
             response,
         }
@@ -457,6 +488,17 @@ mod tests {
             json!({"method":"tools/call","params":{"name":"read_file","arguments":{"path":"a"}}})
         );
         assert_eq!(step.response_json, json!({"result":{"content":[]}}));
+
+        let mut given_up = span(
+            RpcInitiator::Client,
+            json!({"id":8,"method":"tools/call","params":{"name":"slow"}}),
+            json!({"method":"notifications/cancelled","params":{"requestId":8,"reason":"timed out"}}),
+        );
+        given_up.cancelled = true;
+        assert_eq!(
+            step_for(&given_up, "fs").response_json,
+            json!({"cancelled": true, "reason": "timed out"})
+        );
 
         let read = step_for(
             &span(

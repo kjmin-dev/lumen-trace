@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -37,6 +37,29 @@ impl TraceFormatError {
                 | Self::CorruptBlob { .. }
                 | Self::UnsupportedCodec(_)
                 | Self::DanglingBlobReference { .. }
+                | Self::InconsistentStep { .. }
+                | Self::InconsistentRun { .. }
+        )
+    }
+}
+
+impl TraceFormatError {
+    /// Whether the same write may succeed later: another connection holds the archive, or the disk is
+    /// full or failing.
+    pub fn is_transient(&self) -> bool {
+        use rusqlite::ErrorCode;
+        matches!(
+            self,
+            Self::Sqlite(err) if matches!(
+                err.sqlite_error_code(),
+                Some(
+                    ErrorCode::DatabaseBusy
+                        | ErrorCode::DatabaseLocked
+                        | ErrorCode::DiskFull
+                        | ErrorCode::SystemIoFailure
+                        | ErrorCode::CannotOpen
+                )
+            )
         )
     }
 }
@@ -61,8 +84,26 @@ pub enum TraceFormatError {
         step_index: u32,
         digest: String,
     },
+    #[error("step {step_index} of run `{run_id}` is inconsistent: {reason}")]
+    InconsistentStep {
+        run_id: String,
+        step_index: i64,
+        reason: String,
+    },
+    #[error("run `{run_id}` is inconsistent: {reason}")]
+    InconsistentRun { run_id: String, reason: String },
+    #[error("no archive at {}", .0.display())]
+    MissingArchive(PathBuf),
+    #[error("{} is not a .trace archive", .0.display())]
+    NotAnArchive(PathBuf),
     #[error("run `{0}` does not exist")]
     MissingRun(String),
+    #[error("run `{run_id}` has {steps} steps, so it cannot be forked at step {fork_step_index}")]
+    ForkPastEnd {
+        run_id: String,
+        steps: u32,
+        fork_step_index: u32,
+    },
     #[error("step {step_index} of run `{run_id}` is not the call the fork was made from")]
     ForkPointChanged { run_id: String, step_index: u32 },
     #[error(
@@ -187,6 +228,10 @@ pub struct StoredStep {
     pub response_hash: String,
 }
 
+/// Names a stored step for as long as the archive is open, whatever index it is renumbered to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StepId(i64);
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunSummary {
     pub metadata: RunMetadata,
@@ -200,8 +245,12 @@ pub struct RunSummary {
 
 /// Computes a deterministic SHA-256 hex digest over canonicalized JSON (recursively sorted object keys).
 pub fn compute_cassette_key(kind: StepKind, target: &str, canonical_request: &Value) -> String {
+    cassette_key(kind.as_str(), target, canonical_request)
+}
+
+fn cassette_key(kind: &str, target: &str, canonical_request: &Value) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(kind.as_str().as_bytes());
+    hasher.update(kind.as_bytes());
     hasher.update(b":");
     hasher.update(target.as_bytes());
     hasher.update(b":");
@@ -348,8 +397,8 @@ fn write_canonical_json(value: &Value, out: &mut impl CanonicalSink) {
         }
         Value::Object(map) => {
             out.put(b"{");
-            // serde_json's default map iterates in byte order, which is already UTF-16 order unless keys
-            // mix supplementary-plane characters with U+E000..U+FFFF; sort only when it is not.
+            // Maps keep the order they were parsed in, so that a recorded request can be sent again as it
+            // was; sort only the ones that are not in order already.
             if map
                 .iter()
                 .is_sorted_by(|(a, _), (b, _)| utf16_order(a, b).is_le())
@@ -544,6 +593,41 @@ impl TraceArchive {
         let mut archive = Self { conn };
         archive.init_schema()?;
         Ok(archive)
+    }
+
+    /// Opens an archive that must already exist, to append to it. Unlike [`Self::open`], a mistyped path
+    /// is an error rather than a new, empty archive.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self, TraceFormatError> {
+        let path = path.as_ref();
+        // Checks that the file is an archive before `open` would write its tables into it.
+        drop(open_to_read(path)?);
+        Self::open(path)
+    }
+
+    /// Opens an archive that must already exist, to read it. Nothing is written to the file: an archive of
+    /// an older schema version is upgraded in a copy held in memory. Works on archives this process may
+    /// not write to, and on read-only media.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, TraceFormatError> {
+        let path = path.as_ref();
+        let (conn, version) = open_to_read(path)?;
+        if version == TRACE_SCHEMA_VERSION {
+            conn.execute_batch("PRAGMA query_only = ON;")?;
+            return Ok(Self { conn });
+        }
+        let mut copy = Connection::open_in_memory()?;
+        rusqlite::backup::Backup::new(&conn, &mut copy)?.run_to_completion(
+            4_096,
+            Duration::ZERO,
+            None,
+        )?;
+        let mut archive = Self { conn: copy };
+        archive.create_or_upgrade_schema()?;
+        Ok(archive)
+    }
+
+    /// Changes how long a write waits for another connection's transaction from [`BUSY_TIMEOUT`].
+    pub fn set_busy_timeout(&self, timeout: Duration) -> Result<(), TraceFormatError> {
+        Ok(self.conn.busy_timeout(timeout)?)
     }
 
     pub fn open_in_memory() -> Result<Self, TraceFormatError> {
@@ -922,24 +1006,30 @@ impl TraceArchive {
     ///
     /// The check and the insert share one immediate transaction, so two processes recording the same call
     /// from different vantage points (a proxy and a span exporter) keep exactly one of them.
+    ///
+    /// Steps are named by [`StepId`], here and in the result: another recorder of the run that stops
+    /// renumbers it, so an index remembered from an earlier call may by now mean another step.
     pub fn append_next_step_unless_recorded(
         &mut self,
         run_id: &str,
         step: &StepInput,
         window: (i64, i64),
-        is_same_call: impl Fn(&StoredStep) -> bool,
-    ) -> Result<Option<StoredStep>, TraceFormatError> {
+        is_same_call: impl Fn(StepId, &StoredStep) -> bool,
+    ) -> Result<Option<(StepId, StoredStep)>, TraceFormatError> {
         let find_match = |conn: &Connection| -> Result<bool, TraceFormatError> {
             let mut stmt = conn.prepare_cached(&format!(
-                "SELECT {STEP_COLUMNS} FROM steps
+                "SELECT {STEP_COLUMNS}, rowid FROM steps
                  WHERE run_id = ?1 AND kind = ?2 AND started_at_ms BETWEEN ?3 AND ?4
                    AND replayed_from_cassette = 0"
             ))?;
             let mut rows = stmt.query_map(
                 params![run_id, step.kind.as_str(), window.0, window.1],
-                stored_step_from_row,
+                |r| Ok((StepId(r.get("rowid")?), stored_step_from_row(r)?)),
             )?;
-            rows.try_fold(false, |found, row| Ok(found || is_same_call(&row?)))
+            rows.try_fold(false, |found, row| {
+                let (id, earlier) = row?;
+                Ok(found || is_same_call(id, &earlier))
+            })
         };
         // Skip storing payloads for a call already recorded; the check is repeated under the write lock.
         if find_match(&self.conn)? {
@@ -958,8 +1048,9 @@ impl TraceArchive {
             |r| r.get(0),
         )?;
         insert_step(&tx, run_id, step_index, step, &stored)?;
+        let id = StepId(tx.last_insert_rowid());
         tx.commit()?;
-        Ok(Some(stored.into_step(step_index, step)))
+        Ok(Some((id, stored.into_step(step_index, step))))
     }
 
     /// Renumbers a run's steps by start time, keeping the current order between steps that started in the
@@ -1069,9 +1160,20 @@ impl TraceArchive {
     }
 
     /// Decodes every blob and checks its stored size and SHA-256 digest, then checks that every step's
-    /// request and response hash resolves to a stored blob. Returns the first failure found.
+    /// request and response hash resolves to a stored blob, that its cassette key is the one its kind, target
+    /// and request make, and that runs are whole: steps numbered from 0 without gaps, forks with a parent.
+    /// Returns the first failure found.
+    ///
+    /// Names, times, token counts and costs are stored without a digest, so a change to them goes unnoticed.
     pub fn verify_integrity(&self) -> Result<IntegrityReport, TraceFormatError> {
         let mut report = IntegrityReport::default();
+        self.verify_structure()?;
+        let calls = self.recorded_calls()?;
+        let check_calls = |digest: &str, request: &[u8]| {
+            calls
+                .get(digest)
+                .map_or(Ok(()), |calls| verify_cassette_keys(calls, request))
+        };
         // Every chunk on its own first, so a damaged chunk no blob references is still reported. Verified
         // chunk bytes are kept (up to a memory budget) so reassembling the blobs that share them below
         // costs a copy, not another inflate and hash per reference.
@@ -1113,7 +1215,7 @@ impl TraceArchive {
                                 .is_some())
                         },
                     )
-                    .map(|bytes| bytes.len())
+                    .and_then(|bytes| check_calls(&row.digest, &bytes).map(|()| bytes.len()))
                 })
             } else {
                 batch
@@ -1132,7 +1234,7 @@ impl TraceArchive {
                                 None => self.append_verified_chunk(chunk, out),
                             },
                         )
-                        .map(|bytes| bytes.len())
+                        .and_then(|bytes| check_calls(&row.digest, &bytes).map(|()| bytes.len()))
                     })
                     .collect()
             };
@@ -1168,6 +1270,81 @@ impl TraceArchive {
             .query_row("SELECT COUNT(*) * 2 FROM steps", [], |r| r.get::<_, i64>(0))?
             as u64;
         Ok(report)
+    }
+
+    /// Checks what steps and runs say about each other, which no payload digest covers.
+    fn verify_structure(&self) -> Result<(), TraceFormatError> {
+        let gap = self
+            .conn
+            .prepare(
+                "SELECT run_id, step_index, expected FROM (
+                     SELECT run_id, step_index,
+                            ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY step_index) - 1 AS expected
+                     FROM steps)
+                 WHERE step_index <> expected LIMIT 1",
+            )?
+            .query_row([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?))
+            })
+            .optional()?;
+        if let Some((run_id, step_index, expected)) = gap {
+            return Err(TraceFormatError::InconsistentStep {
+                run_id,
+                step_index,
+                reason: format!("step {expected} is missing"),
+            });
+        }
+        let orphan: Option<(String, String)> = self
+            .conn
+            .prepare(
+                "SELECT run_id, parent_run_id FROM runs
+                 WHERE parent_run_id IS NOT NULL
+                   AND parent_run_id NOT IN (SELECT run_id FROM runs) LIMIT 1",
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((run_id, parent)) = orphan {
+            return Err(TraceFormatError::InconsistentRun {
+                run_id,
+                reason: format!("its parent run `{parent}` does not exist"),
+            });
+        }
+        let runless: Option<(String, i64)> = self
+            .conn
+            .prepare(
+                "SELECT run_id, step_index FROM steps
+                 WHERE run_id NOT IN (SELECT run_id FROM runs) LIMIT 1",
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((run_id, step_index)) = runless {
+            return Err(TraceFormatError::InconsistentStep {
+                run_id,
+                step_index,
+                reason: "its run does not exist".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Every distinct call the steps record, by the digest of its request.
+    fn recorded_calls(&self) -> Result<HashMap<String, Vec<RecordedCall>>, TraceFormatError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT request_hash, kind, model_or_server, cassette_key, run_id, step_index
+             FROM steps GROUP BY request_hash, kind, model_or_server, cassette_key",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut calls: HashMap<String, Vec<RecordedCall>> = HashMap::new();
+        while let Some(r) = rows.next()? {
+            calls.entry(r.get(0)?).or_default().push(RecordedCall {
+                kind: r.get(1)?,
+                target: r.get(2)?,
+                cassette_key: r.get(3)?,
+                run_id: r.get(4)?,
+                step_index: r.get(5)?,
+            });
+        }
+        Ok(calls)
     }
 
     /// Streams every row of `blobs` or `chunks` in batches of bounded stored size, so verification can
@@ -1284,6 +1461,94 @@ impl TraceArchive {
             })?;
         Ok(serde_json::from_slice(&raw)?)
     }
+}
+
+/// Opens the existing archive at `path` without changing it, and returns its schema version.
+fn open_to_read(path: &Path) -> Result<(Connection, u32), TraceFormatError> {
+    if !path.is_file() {
+        return Err(TraceFormatError::MissingArchive(path.to_owned()));
+    }
+    // Read-write (SQLite falls back to read-only by itself), since closing the last connection then folds
+    // the write-ahead log in and removes its files; a read-only one leaves them behind.
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    match schema_version(&conn, path) {
+        // WAL mode needs a shared-memory file beside the archive, which cannot be made in a directory this
+        // process may not write to. With no log there either, the main file is complete and nobody is
+        // writing it: read it as it is.
+        Err(TraceFormatError::Sqlite(err))
+            if matches!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::ReadOnly)
+            ) && !wal_path(path).exists() =>
+        {
+            let conn = Connection::open_with_flags(
+                immutable_uri(path),
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI,
+            )?;
+            let version = schema_version(&conn, path)?;
+            Ok((conn, version))
+        }
+        version => Ok((conn, version?)),
+    }
+}
+
+fn schema_version(conn: &Connection, path: &Path) -> Result<u32, TraceFormatError> {
+    let not_an_archive = || TraceFormatError::NotAnArchive(path.to_owned());
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|err| match err.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::NotADatabase) => not_an_archive(),
+            _ => err.into(),
+        })?;
+    if !has_meta {
+        return Err(not_an_archive());
+    }
+    let stored: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(not_an_archive)?;
+    match stored.parse::<u32>() {
+        Ok(version) if version <= TRACE_SCHEMA_VERSION => Ok(version),
+        _ => Err(TraceFormatError::UnsupportedSchemaVersion(stored)),
+    }
+}
+
+fn wal_path(path: &Path) -> PathBuf {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    PathBuf::from(wal)
+}
+
+/// A SQLite URI for a file nothing will change while it is open.
+fn immutable_uri(path: &Path) -> String {
+    let mut uri = "file:".to_owned();
+    for byte in path.to_string_lossy().bytes() {
+        match byte {
+            b'%' | b'?' | b'#' => {
+                let _ = write!(uri, "%{byte:02x}");
+            }
+            _ if byte.is_ascii() => uri.push(char::from(byte)),
+            _ => {
+                let _ = write!(uri, "%{byte:02x}");
+            }
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
 }
 
 /// Runs `attempt` again while SQLite reports the database busy without having waited on the busy handler,
@@ -1412,6 +1677,18 @@ fn insert_fork(
     let Some(agent_name) = agent_name else {
         return Err(TraceFormatError::MissingRun(parent_run_id.to_owned()));
     };
+    let steps: u32 = conn.query_row(
+        "SELECT COUNT(*) FROM steps WHERE run_id = ?1",
+        params![parent_run_id],
+        |r| r.get(0),
+    )?;
+    if fork_step_index > steps {
+        return Err(TraceFormatError::ForkPastEnd {
+            run_id: parent_run_id.to_owned(),
+            steps,
+            fork_step_index,
+        });
+    }
     conn.execute(
         "INSERT INTO runs (run_id, agent_name, created_at_ms, parent_run_id, fork_step_index)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1480,6 +1757,38 @@ pub struct ExportedRun {
     pub parent_run_id: Option<String>,
     pub fork_step_index: Option<u32>,
     pub steps: Vec<ExportedStep>,
+}
+
+/// What a cassette key is made from besides the request, and one step that holds the key.
+struct RecordedCall {
+    kind: String,
+    target: String,
+    cassette_key: String,
+    run_id: String,
+    step_index: i64,
+}
+
+/// Checks the key of every call that sent `request` against the request itself.
+fn verify_cassette_keys(calls: &[RecordedCall], request: &[u8]) -> Result<(), TraceFormatError> {
+    let parsed: Value = serde_json::from_slice(request)?;
+    for call in calls {
+        let inconsistent = |reason: String| TraceFormatError::InconsistentStep {
+            run_id: call.run_id.clone(),
+            step_index: call.step_index,
+            reason,
+        };
+        if StepKind::parse(&call.kind).as_str() != call.kind {
+            return Err(inconsistent(format!("unknown kind `{}`", call.kind)));
+        }
+        let expected = cassette_key(&call.kind, &call.target, &parsed);
+        if expected != call.cassette_key {
+            return Err(inconsistent(format!(
+                "its cassette key is `{}`, but its request makes `{expected}`",
+                call.cassette_key
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// One row of `blobs` or `chunks` as stored.
@@ -1662,6 +1971,172 @@ fn check_decoded(digest: &str, expected_len: u64, decoded: &[u8]) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    /// A run of `steps` steps in a new archive at `path`.
+    fn write_archive(path: &Path, steps: u32) {
+        let mut archive = TraceArchive::open(path).expect("open");
+        archive
+            .create_run(&RunMetadata {
+                run_id: "run".to_owned(),
+                agent_name: "a".to_owned(),
+                created_at_ms: 0,
+                parent_run_id: None,
+                fork_step_index: None,
+            })
+            .expect("run");
+        for step_index in 0..steps {
+            archive
+                .append_step(
+                    "run",
+                    &StepInput {
+                        step_index,
+                        kind: StepKind::LlmCompletion,
+                        name: "POST /v1/messages".to_owned(),
+                        model_or_server: "m".to_owned(),
+                        started_at_ms: i64::from(step_index),
+                        duration_ms: 1,
+                        ttft_ms: None,
+                        input_tokens: 1,
+                        output_tokens: 1,
+                        cost_microdollars: 1,
+                        replayed_from_cassette: false,
+                        request_json: json!({"model": "m", "a": step_index}),
+                        response_json: json!({"status": 200}),
+                    },
+                )
+                .expect("step");
+        }
+    }
+
+    #[test]
+    fn opening_for_reading_creates_and_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("typo.trace");
+        for open in [
+            |path: &Path| TraceArchive::open_read_only(path),
+            |path: &Path| TraceArchive::open_existing(path),
+        ] {
+            assert!(matches!(
+                open(&missing),
+                Err(TraceFormatError::MissingArchive(_))
+            ));
+            assert!(!missing.exists());
+        }
+        for (name, content) in [
+            ("text", &b"not a database, but long enough to be read"[..]),
+            ("empty", b""),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).expect("write");
+            assert!(
+                matches!(
+                    TraceArchive::open_read_only(&path),
+                    Err(TraceFormatError::NotAnArchive(_))
+                ),
+                "{name}"
+            );
+            assert_eq!(std::fs::read(&path).expect("read"), content, "{name}");
+        }
+
+        let path = dir.path().join("a.trace");
+        write_archive(&path, 1);
+        // An archive of the first schema version: no chunks.
+        Connection::open(&path)
+            .and_then(|c| {
+                c.execute_batch(
+                    "UPDATE meta SET value = '1'; DROP TABLE chunks; PRAGMA wal_checkpoint(TRUNCATE);",
+                )
+            })
+            .expect("downgrade");
+        let before = std::fs::read(&path).expect("read");
+        let archive = TraceArchive::open_read_only(&path).expect("open");
+        archive.verify_integrity().expect("verifies");
+        assert_eq!(archive.export_runs().expect("export")[0].steps.len(), 1);
+        drop(archive);
+        assert_eq!(std::fs::read(&path).expect("read"), before);
+        for suffix in ["-wal", "-shm"] {
+            let beside = dir.path().join(format!("a.trace{suffix}"));
+            assert!(!beside.exists(), "{} left behind", beside.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_archive_on_read_only_media_can_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().join("100% read?only #1 é");
+        std::fs::create_dir(&folder).expect("folder");
+        let path = folder.join("a.trace");
+        write_archive(&path, 2);
+        let allow = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        allow(&path, 0o444);
+        allow(&folder, 0o555);
+        let read = TraceArchive::open_read_only(&path).and_then(|a| a.verify_integrity());
+        allow(&folder, 0o755);
+        assert_eq!(read.expect("verifies").step_references, 4);
+    }
+
+    #[test]
+    fn a_run_cannot_be_forked_past_its_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.trace");
+        write_archive(&path, 2);
+        let mut archive = TraceArchive::open_existing(&path).expect("open");
+        assert_eq!(archive.fork_run("run", "whole", 2, 0).expect("at end"), 2);
+        assert!(matches!(
+            archive.fork_run("run", "past", 3, 0),
+            Err(TraceFormatError::ForkPastEnd { steps: 2, .. })
+        ));
+        assert_eq!(archive.summarize_runs().expect("runs").len(), 2);
+    }
+
+    #[test]
+    fn verify_checks_what_steps_and_runs_say_about_each_other() {
+        for (damage, expected) in [
+            (
+                "UPDATE steps SET cassette_key = 'beef' WHERE step_index = 1",
+                "cassette key is `beef`",
+            ),
+            (
+                "UPDATE steps SET model_or_server = 'other' WHERE step_index = 0",
+                "step 0 of run `run`",
+            ),
+            (
+                "UPDATE steps SET kind = 'embedding' WHERE step_index = 0",
+                "step 0 of run `run`",
+            ),
+            (
+                "UPDATE steps SET kind = 'telepathy' WHERE step_index = 0",
+                "unknown kind `telepathy`",
+            ),
+            (
+                "UPDATE steps SET request_hash = (SELECT request_hash FROM steps WHERE step_index = 1)
+                 WHERE step_index = 0",
+                "step 0 of run `run`",
+            ),
+            (
+                "DELETE FROM steps WHERE step_index = 1",
+                "step 1 is missing",
+            ),
+            (
+                "UPDATE runs SET parent_run_id = 'nobody'",
+                "parent run `nobody`",
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("a.trace");
+            write_archive(&path, 3);
+            let archive = TraceArchive::open_existing(&path).expect("open");
+            archive.verify_integrity().expect("verifies untouched");
+            archive.conn.execute_batch(damage).expect("damage");
+            let err = archive.verify_integrity().expect_err(damage);
+            assert!(err.is_integrity_failure(), "{damage}: {err}");
+            assert!(err.to_string().contains(expected), "{damage}: {err}");
+        }
+    }
+
     use serde_json::json;
 
     use super::*;
@@ -2466,7 +2941,7 @@ mod tests {
         let mut span = proxied.clone();
         span.request_json = serde_json::json!({"from": "span"});
         span.started_at_ms = 1_004;
-        let same_name = |s: &StoredStep| s.name == "tools/call:read";
+        let same_name = |_: StepId, s: &StoredStep| s.name == "tools/call:read";
         let kept = archive
             .append_next_step_unless_recorded("r", &span, (900, 1_100), same_name)
             .expect("append");
@@ -2476,13 +2951,13 @@ mod tests {
         let outside = archive
             .append_next_step_unless_recorded("r", &span, (1_001, 1_100), same_name)
             .expect("append");
-        assert_eq!(outside.map(|s| s.step_index), Some(1));
+        assert_eq!(outside.map(|(_, s)| s.step_index), Some(1));
         let mut other_kind = span.clone();
         other_kind.kind = StepKind::ToolCall;
         let kept = archive
-            .append_next_step_unless_recorded("r", &other_kind, (0, 5_000), |_| true)
+            .append_next_step_unless_recorded("r", &other_kind, (0, 5_000), |_, _| true)
             .expect("append");
-        assert_eq!(kept.map(|s| s.step_index), Some(2));
+        assert_eq!(kept.map(|(_, s)| s.step_index), Some(2));
         assert_eq!(archive.list_steps("r").expect("steps").len(), 3);
         archive.verify_integrity().expect("verify");
     }

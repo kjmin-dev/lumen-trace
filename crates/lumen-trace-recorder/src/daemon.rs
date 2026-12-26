@@ -36,8 +36,8 @@ use tokio::net::TcpListener;
 use crate::mcp::lock;
 use crate::pricing::PriceTable;
 use crate::proxy::{
-    CallRecord, Capture, Clients, ProxyBody, Route, default_routes, error_chain, is_event_stream,
-    json_response, serve_connections,
+    CallRecord, Capture, Clients, Ending, ProxyBody, Route, default_routes, is_event_stream,
+    json_response, serve_connections, upstream_error,
 };
 use crate::recorder::now_ms;
 
@@ -544,7 +544,7 @@ impl DaemonState {
                     format!(
                         "upstream `{}` failed: {}",
                         live.route.name,
-                        error_chain(&err)
+                        upstream_error(err)
                     ),
                 )
             })?;
@@ -555,14 +555,15 @@ impl DaemonState {
             self.config.max_recorded_response_bytes,
         );
         // An answer that breaks off has still been paid for: keep what arrived, marked with the error.
-        let broke_off = loop {
+        let ending = loop {
             match upstream.chunk().await {
                 Ok(Some(bytes)) => capture.push(&bytes, now_ms()),
-                Ok(None) => break None,
-                Err(err) => break Some(error_chain(&err)),
+                Ok(None) => break Ending::Complete,
+                Err(err) => break Ending::UpstreamError(upstream_error(err)),
             }
         };
-        Ok(capture.finish(status, false, broke_off, &self.config.prices))
+        let (step, _) = capture.finish(status, ending, &self.config.prices);
+        Ok(step)
     }
 }
 

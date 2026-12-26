@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumen_trace_format::{
-    RunMetadata, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
+    RunMetadata, StepId, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
 };
 
 /// Milliseconds since the Unix epoch, the clock every `.trace` timestamp uses.
@@ -24,7 +24,11 @@ pub enum RecordOutcome<'a> {
     Written(&'a StoredStep),
     /// Left out because the run already holds a record of the same call.
     Duplicate(&'a StepInput),
+    /// Not written yet: the archive could not take it just now, and the writer will try again.
+    Retrying(&'a TraceFormatError),
     Failed(&'a TraceFormatError),
+    /// Something the user should know about what is, or is not, being recorded.
+    Notice(&'a str),
 }
 
 /// Called on the writer thread with the outcome of each step.
@@ -71,7 +75,18 @@ struct Job {
     step: StepInput,
     same_call: Option<SameCall>,
     not_before: Option<Instant>,
+    /// Writes that have failed so far.
+    failures: u32,
 }
+
+enum Message {
+    Step(Box<Job>),
+    Notice(String),
+}
+
+/// How often a step the archive cannot take is tried again, after 1, 2, 4… seconds: a full disk or a lock
+/// held longer than SQLite waits for may clear, and the call cannot be recorded any other way.
+const WRITE_RETRIES: u32 = 6;
 
 /// Owns one `.trace` archive on a dedicated thread and appends the steps recorders send it, each in its
 /// own transaction, so a step is durable as soon as its call completes.
@@ -83,7 +98,7 @@ struct Job {
 /// steps by start time.
 pub struct Recorder {
     run_id: String,
-    sender: Option<mpsc::Sender<Job>>,
+    sender: Option<mpsc::Sender<Message>>,
     worker: Option<JoinHandle<()>>,
     done: mpsc::Receiver<RecorderReport>,
 }
@@ -91,29 +106,35 @@ pub struct Recorder {
 /// A cloneable way to hand finished steps to a [`Recorder`].
 #[derive(Clone)]
 pub struct RecorderHandle {
-    sender: mpsc::Sender<Job>,
+    sender: mpsc::Sender<Message>,
 }
 
 impl RecorderHandle {
     /// Queues `step` for the archive; its `step_index` is assigned when it is written. Steps sent after the
     /// recorder has stopped are dropped.
     pub fn record(&self, step: StepInput) {
-        let _ = self.sender.send(Job {
+        self.send(step, None, None);
+    }
+
+    /// Tells the recorder's observer something about the recording.
+    pub fn notice(&self, message: impl Into<String>) {
+        let _ = self.sender.send(Message::Notice(message.into()));
+    }
+
+    fn send(&self, step: StepInput, same_call: Option<SameCall>, not_before: Option<Instant>) {
+        let _ = self.sender.send(Message::Step(Box::new(Job {
             step,
-            same_call: None,
-            not_before: None,
-        });
+            same_call,
+            not_before,
+            failures: 0,
+        })));
     }
 
     /// Queues `step` to be written no sooner than `delay` from now, and only if the run holds no record of
     /// the same call by then. The delay lets a record made from another vantage point, possibly by
     /// another process, land first. A recorder that stops writes delayed steps at once.
     pub fn record_unless_recorded(&self, step: StepInput, same_call: SameCall, delay: Duration) {
-        let _ = self.sender.send(Job {
-            step,
-            same_call: Some(same_call),
-            not_before: Some(Instant::now() + delay),
-        });
+        self.send(step, Some(same_call), Some(Instant::now() + delay));
     }
 }
 
@@ -138,12 +159,13 @@ struct Writer {
     report: RecorderReport,
     /// Steps written since the last checkpoint.
     dirty: bool,
-    /// Indexes of the steps this writer wrote for jobs with a `SameCall` rule.
-    written_unless_recorded: HashSet<u32>,
+    /// The steps this writer wrote for jobs with a `SameCall` rule.
+    written_unless_recorded: HashSet<StepId>,
 }
 
 impl Writer {
-    fn write(&mut self, job: &Job) {
+    /// Writes `job`'s step, or returns the job if the archive cannot take it for now and `may_retry`.
+    fn write(&mut self, mut job: Box<Job>, may_retry: bool) -> Option<Box<Job>> {
         let outcome = match &job.same_call {
             None => self
                 .archive
@@ -159,14 +181,14 @@ impl Writer {
                     &self.run_id,
                     &job.step,
                     window,
-                    |earlier| {
-                        !own.contains(&earlier.step_index) && same.matches(&job.step, earlier)
-                    },
+                    |id, earlier| !own.contains(&id) && same.matches(&job.step, earlier),
                 );
-                if let Ok(Some(stored)) = &outcome {
-                    self.written_unless_recorded.insert(stored.step_index);
-                }
-                outcome
+                outcome.map(|written| {
+                    written.map(|(id, stored)| {
+                        self.written_unless_recorded.insert(id);
+                        stored
+                    })
+                })
             }
         };
         let observed = match &outcome {
@@ -179,13 +201,24 @@ impl Writer {
                 self.report.duplicates_skipped += 1;
                 RecordOutcome::Duplicate(&job.step)
             }
+            Err(err) if may_retry && job.failures < WRITE_RETRIES && err.is_transient() => {
+                job.not_before = Some(Instant::now() + Duration::from_secs(1 << job.failures));
+                job.failures += 1;
+                RecordOutcome::Retrying(err)
+            }
             Err(err) => {
                 self.report.steps_failed += 1;
                 RecordOutcome::Failed(err)
             }
         };
+        let retry = matches!(observed, RecordOutcome::Retrying(_));
+        self.observe(observed);
+        retry.then_some(job)
+    }
+
+    fn observe(&mut self, outcome: RecordOutcome<'_>) {
         if let Some(observe) = self.observer.as_mut() {
-            observe(observed);
+            observe(outcome);
         }
     }
 
@@ -196,41 +229,33 @@ impl Writer {
         }
     }
 
-    fn run(mut self, receiver: &mpsc::Receiver<Job>) -> RecorderReport {
-        // Delayed jobs, earliest first; the sequence number keeps equal deadlines in arrival order.
-        let mut delayed: BinaryHeap<Reverse<(Instant, u64)>> = BinaryHeap::new();
-        let mut parked: HashMap<u64, Job> = HashMap::new();
-        let mut sequence = 0_u64;
+    fn run(mut self, receiver: &mpsc::Receiver<Message>) -> RecorderReport {
+        let mut delayed = DelayedJobs::default();
         loop {
             let now = Instant::now();
-            while let Some(Reverse((due, seq))) = delayed.peek().copied()
-                && due <= now
-            {
-                delayed.pop();
-                if let Some(job) = parked.remove(&seq) {
-                    self.write(&job);
+            while let Some(job) = delayed.pop_due(now) {
+                if let Some(job) = self.write(job, true) {
+                    delayed.push(job);
                 }
             }
-            let wait = delayed
-                .peek()
-                .map_or(CHECKPOINT_WHEN_IDLE_FOR, |Reverse((due, _))| {
-                    due.saturating_duration_since(now)
-                        .min(CHECKPOINT_WHEN_IDLE_FOR)
-                });
+            let wait = delayed.next_due().map_or(CHECKPOINT_WHEN_IDLE_FOR, |due| {
+                due.saturating_duration_since(now)
+                    .min(CHECKPOINT_WHEN_IDLE_FOR)
+            });
             match receiver.recv_timeout(wait) {
-                Ok(job) => match job.not_before {
-                    Some(due) if due > Instant::now() => {
-                        sequence += 1;
-                        delayed.push(Reverse((due, sequence)));
-                        parked.insert(sequence, job);
+                Ok(Message::Notice(text)) => self.observe(RecordOutcome::Notice(&text)),
+                Ok(Message::Step(job)) => {
+                    let waits = if job.not_before.is_some_and(|due| due > Instant::now()) {
+                        Some(job)
+                    } else {
+                        self.write(job, true)
+                    };
+                    if let Some(job) = waits {
+                        delayed.push(job);
                     }
-                    _ => self.write(&job),
-                },
+                }
                 Err(RecvTimeoutError::Timeout) => {
-                    if delayed
-                        .peek()
-                        .is_none_or(|Reverse((due, _))| *due > Instant::now())
-                    {
+                    if delayed.next_due().is_none_or(|due| due > Instant::now()) {
                         self.checkpoint_if_dirty();
                     }
                 }
@@ -238,10 +263,8 @@ impl Writer {
             }
         }
         // Every sender is gone: nothing else can arrive, so delayed steps need wait no longer.
-        while let Some(Reverse((_, seq))) = delayed.pop() {
-            if let Some(job) = parked.remove(&seq) {
-                self.write(&job);
-            }
+        while let Some(job) = delayed.pop() {
+            self.write(job, false);
         }
         self.report.reordered = self
             .archive
@@ -251,6 +274,38 @@ impl Writer {
             self.checkpoint_if_dirty();
         }
         self.report
+    }
+}
+
+/// Jobs waiting for their time, earliest first.
+#[derive(Default)]
+struct DelayedJobs {
+    /// The sequence number keeps equal deadlines in arrival order.
+    order: BinaryHeap<Reverse<(Instant, u64)>>,
+    jobs: HashMap<u64, Box<Job>>,
+    sequence: u64,
+}
+
+impl DelayedJobs {
+    fn push(&mut self, job: Box<Job>) {
+        self.sequence += 1;
+        let due = job.not_before.unwrap_or_else(Instant::now);
+        self.order.push(Reverse((due, self.sequence)));
+        self.jobs.insert(self.sequence, job);
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.order.peek().map(|Reverse((due, _))| *due)
+    }
+
+    fn pop(&mut self) -> Option<Box<Job>> {
+        let Reverse((_, sequence)) = self.order.pop()?;
+        self.jobs.remove(&sequence)
+    }
+
+    fn pop_due(&mut self, now: Instant) -> Option<Box<Job>> {
+        self.next_due().filter(|due| *due <= now)?;
+        self.pop()
     }
 }
 
@@ -264,7 +319,7 @@ impl Recorder {
     ) -> Result<Self, TraceFormatError> {
         let mut store = TraceArchive::open(archive)?;
         store.ensure_run(run)?;
-        let (sender, receiver) = mpsc::channel::<Job>();
+        let (sender, receiver) = mpsc::channel::<Message>();
         let (done_sender, done) = mpsc::channel();
         let run_id = run.run_id.clone();
         let writer = Writer {
@@ -367,6 +422,8 @@ mod tests {
                     RecordOutcome::Written(s) => format!("wrote {}", s.name),
                     RecordOutcome::Duplicate(s) => format!("skipped {}", s.name),
                     RecordOutcome::Failed(e) => format!("failed {e}"),
+                    RecordOutcome::Retrying(e) => format!("retrying {e}"),
+                    RecordOutcome::Notice(text) => format!("notice {text}"),
                 });
             })),
         )
@@ -422,6 +479,96 @@ mod tests {
                     .len()
                     == 0,
             "the log is folded into the main file on close"
+        );
+    }
+
+    /// An MCP relay that exits renumbers the run it shares with a proxy still recording. The proxy must
+    /// still tell the spans it wrote itself from other recorders' records of the same call.
+    #[test]
+    fn identical_spans_are_kept_when_another_recorder_renumbers_the_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("t.trace");
+        let (sender, written) = mpsc::channel();
+        let proxy = Recorder::open(
+            &path,
+            &run(),
+            Some(Box::new(move |outcome| {
+                let _ = sender.send(matches!(outcome, RecordOutcome::Written(_)));
+            })),
+        )
+        .expect("proxy");
+        let wait = || written.recv_timeout(Duration::from_secs(10));
+        let span = |at| {
+            proxy.handle().record_unless_recorded(
+                step("read", StepKind::ToolCall, at),
+                SameCall {
+                    kind: StepKind::ToolCall,
+                    model_or_server: Vec::new(),
+                    name: Some("read".to_owned()),
+                    tolerance_ms: 500,
+                },
+                Duration::ZERO,
+            );
+        };
+        proxy
+            .handle()
+            .record(step("later", StepKind::ToolCall, 900_000));
+        assert_eq!(wait(), Ok(true));
+        span(1_000);
+        assert_eq!(wait(), Ok(true));
+        let relay = Recorder::open(&path, &run(), None).expect("relay");
+        let renumbered = relay.close(Duration::from_secs(10)).expect("closed");
+        assert!(renumbered.reordered, "the span started first");
+        span(1_001);
+        assert_eq!(wait(), Ok(true), "the second call is not the first");
+        let report = proxy.close(Duration::from_secs(10)).expect("closed");
+        assert_eq!((report.steps_written, report.duplicates_skipped), (3, 0));
+    }
+
+    #[test]
+    fn a_step_the_archive_cannot_take_is_tried_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("t.trace");
+        let mut store = TraceArchive::open(&path).expect("archive");
+        store.ensure_run(&run()).expect("run");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let mut writer = Writer {
+            archive: store,
+            run_id: "r".to_owned(),
+            observer: Some(Box::new(move |outcome| {
+                log.lock().expect("log").push(match outcome {
+                    RecordOutcome::Written(_) => "written",
+                    RecordOutcome::Retrying(_) => "retrying",
+                    RecordOutcome::Failed(_) => "failed",
+                    RecordOutcome::Duplicate(_) | RecordOutcome::Notice(_) => "other",
+                });
+            })),
+            report: RecorderReport::default(),
+            dirty: false,
+            written_unless_recorded: HashSet::new(),
+        };
+        writer
+            .archive
+            .set_busy_timeout(Duration::ZERO)
+            .expect("timeout");
+        let job = Box::new(Job {
+            step: step("read", StepKind::ToolCall, 1),
+            same_call: None,
+            not_before: None,
+            failures: 0,
+        });
+        let lock = rusqlite::Connection::open(&path).expect("open");
+        lock.execute_batch("BEGIN IMMEDIATE").expect("lock");
+        let job = writer.write(job, true).expect("kept for later");
+        assert_eq!(job.failures, 1);
+        assert!(job.not_before.is_some_and(|due| due > Instant::now()));
+        lock.execute_batch("ROLLBACK").expect("unlock");
+        assert!(writer.write(job, true).is_none());
+        assert_eq!(*seen.lock().expect("log"), ["retrying", "written"]);
+        assert_eq!(
+            (writer.report.steps_written, writer.report.steps_failed),
+            (1, 0)
         );
     }
 

@@ -339,6 +339,56 @@ fn a_fork_is_dated_when_it_is_made() {
     );
 }
 
+/// A mistyped path in CI must fail the job, not verify a new, empty archive.
+#[test]
+fn commands_that_read_an_archive_refuse_a_missing_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("typo.trace");
+    let path = missing.display().to_string();
+    for args in [
+        &["verify", &path][..],
+        &["inspect", &path],
+        &["export", &path],
+        &[
+            "fork",
+            &path,
+            "--parent-run",
+            "a",
+            "--new-run",
+            "b",
+            "--from-step",
+            "0",
+        ],
+    ] {
+        let out = lumen_trace(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("no archive at"),
+            "{args:?}"
+        );
+        assert!(!missing.exists(), "{args:?} created an archive");
+    }
+}
+
+#[test]
+fn a_proxy_that_cannot_listen_leaves_no_archive() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let archive = dir.path().join("busy.trace");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listen = taken.local_addr().expect("addr").to_string();
+    let out = lumen_trace(&[
+        "proxy",
+        "--archive",
+        &archive.display().to_string(),
+        "--listen",
+        &listen,
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&listen), "{stderr}");
+    assert!(!archive.exists());
+}
+
 #[test]
 fn serve_refuses_a_missing_archive_and_unknown_routes() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -9,12 +9,14 @@
 //! token.
 //!
 //! Only request and response bodies are recorded. Headers (and so API keys and MCP session ids), query
-//! strings (where Gemini accepts `key=`) and the upstream host never reach the archive.
+//! strings (where Gemini accepts `key=`) and the upstream host never reach the archive, not even inside the
+//! message of a failed call.
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -33,6 +35,7 @@ use lumen_trace_format::{StepInput, StepKind};
 use lumen_trace_proxy::{SseStreamTap, TokenUsage};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 use crate::genai::{self, SpanStep};
 use crate::mcp::{McpSession, lock};
@@ -191,7 +194,8 @@ struct ProxyState {
     max_request_bytes: usize,
     max_recorded_response_bytes: usize,
     recorder: RecorderHandle,
-    prices: Arc<PriceTable>,
+    prices: Prices,
+    stop: Stop,
     otlp_grace: Duration,
     /// Streamable HTTP MCP sessions by route name and `Mcp-Session-Id`.
     mcp_sessions: Mutex<HashMap<(String, String), SharedSession>>,
@@ -199,6 +203,67 @@ struct ProxyState {
 }
 
 type SharedSession = Arc<Mutex<McpSession>>;
+
+/// The price table, and the models a user has been told it lacks.
+#[derive(Clone)]
+struct Prices {
+    table: Arc<PriceTable>,
+    unpriced: Arc<Mutex<HashSet<String>>>,
+}
+
+/// How far the proxy has got in stopping.
+#[derive(Clone)]
+struct Stop {
+    /// Turns true when the proxy starts to stop: calls in flight may finish, but streams that only wait for
+    /// news end now.
+    requested: watch::Receiver<bool>,
+    /// Set once the proxy cuts off what is still open.
+    cut_off: Arc<AtomicBool>,
+}
+
+impl Stop {
+    /// How a response dropped unfinished ended: hyper drops it when the client goes away, the runtime when
+    /// the proxy stops waiting.
+    fn dropped(&self) -> Ending {
+        if self.cut_off.load(Ordering::Acquire) {
+            Ending::ProxyStopped
+        } else {
+            Ending::ClientDisconnected
+        }
+    }
+}
+
+/// Marks everything still open as cut off by the proxy when `serve` returns or is itself dropped.
+struct CutOffOnDrop(Arc<AtomicBool>);
+
+impl Drop for CutOffOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// How a response ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ending {
+    Complete,
+    ClientDisconnected,
+    /// The proxy stopped before the response was over.
+    ProxyStopped,
+    UpstreamError(String),
+}
+
+impl Ending {
+    /// Notes in a recorded response what kept it from completing.
+    fn note(self, response: &mut Map<String, Value>) {
+        let (key, value) = match self {
+            Self::Complete => return,
+            Self::ClientDisconnected => ("client_disconnected", Value::Bool(true)),
+            Self::ProxyStopped => ("proxy_stopped", Value::Bool(true)),
+            Self::UpstreamError(message) => ("upstream_error", Value::from(message)),
+        };
+        response.insert(key.to_owned(), value);
+    }
+}
 
 /// What the OTLP receiver remembers about spans it has seen.
 #[derive(Default)]
@@ -310,9 +375,10 @@ pub(crate) async fn serve_connections<F>(
     let _ = tokio::time::timeout(drain_timeout, graceful.shutdown()).await;
 }
 
-/// Serves `listener` until `shutdown` resolves, then stops accepting and waits up to the configured drain
-/// timeout for open connections to finish their calls. Every call is recorded through `recorder` as it
-/// completes.
+/// Serves `listener` until `shutdown` resolves, then stops accepting, ends the streams MCP clients listen on
+/// and waits up to the configured drain timeout for open connections to finish their calls. Every call is
+/// recorded through `recorder` as it completes. Dropping the future stops waiting: calls still open are
+/// recorded as they are when the runtime drops them.
 pub async fn serve(
     listener: TcpListener,
     config: ProxyConfig,
@@ -320,6 +386,12 @@ pub async fn serve(
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
     let clients = Clients::new()?;
+    let (stopping, requested) = watch::channel(false);
+    let stop = Stop {
+        requested,
+        cut_off: Arc::new(AtomicBool::new(false)),
+    };
+    let _cut_off = CutOffOnDrop(Arc::clone(&stop.cut_off));
     let state = Arc::new(ProxyState {
         routes: config
             .routes
@@ -332,7 +404,11 @@ pub async fn serve(
         max_request_bytes: config.max_request_bytes,
         max_recorded_response_bytes: config.max_recorded_response_bytes,
         recorder,
-        prices: config.prices,
+        prices: Prices {
+            table: config.prices,
+            unpriced: Arc::default(),
+        },
+        stop,
         otlp_grace: config.otlp_grace,
         mcp_sessions: Mutex::new(HashMap::new()),
         spans: Mutex::new(SpanMemory::default()),
@@ -341,6 +417,10 @@ pub async fn serve(
     let handler = {
         let state = Arc::clone(&state);
         move |request| handle(Arc::clone(&state), request)
+    };
+    let shutdown = async {
+        shutdown.await;
+        let _ = stopping.send(true);
     };
     serve_connections(listener, shutdown, config.drain_timeout, handler).await;
     // MCP sessions the client never ended: their pending requests go unanswered.
@@ -406,7 +486,7 @@ impl ProxyState {
             if !lock(&self.spans).keep(span) {
                 continue;
             }
-            if let Some(SpanStep { step, same_call }) = genai::step_for(span, &self.prices) {
+            if let Some(SpanStep { step, same_call }) = genai::step_for(span, &self.prices.table) {
                 self.recorder
                     .record_unless_recorded(step, same_call, self.otlp_grace);
             }
@@ -439,6 +519,74 @@ impl CallRecord {
             clock: Instant::now(),
         }
     }
+}
+
+/// A call waiting for its response to begin. A client that gives up first (an SDK's timeout, usually)
+/// drops the handler with this in it, and the call is recorded with what is known of it.
+struct PendingCall {
+    call: Option<CallRecord>,
+    recorder: RecorderHandle,
+    prices: Prices,
+    stop: Stop,
+}
+
+impl PendingCall {
+    /// The response has begun: whoever observes it records the call.
+    fn answered(mut self) -> Option<CallRecord> {
+        self.call.take()
+    }
+
+    /// No response will come.
+    fn failed(mut self, message: String) {
+        self.record(
+            Some(StatusCode::BAD_GATEWAY),
+            Ending::UpstreamError(message),
+        );
+    }
+
+    fn record(&mut self, status: Option<StatusCode>, ending: Ending) {
+        if let Some(call) = self.call.take() {
+            let mut response = status.map_or_else(Map::new, status_of);
+            ending.note(&mut response);
+            let (step, _) =
+                call.into_step(response, None, TokenUsage::default(), &self.prices.table);
+            self.recorder.record(step);
+        }
+    }
+}
+
+impl Drop for PendingCall {
+    fn drop(&mut self) {
+        let ending = self.stop.dropped();
+        self.record(None, ending);
+    }
+}
+
+/// The JSON object a call sent, or `None` for anything else (model listings, file uploads), which is
+/// relayed without being recorded. A compressed body is inflated for the record only.
+fn recordable_request(
+    state: &ProxyState,
+    headers: &HeaderMap,
+    body: &Bytes,
+    path: &str,
+) -> Option<Value> {
+    let encoding = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok());
+    let parsed = if encoding.is_none() {
+        serde_json::from_slice::<Value>(body)
+    } else {
+        match otlp::decode_content_encoding(encoding, body, state.max_request_bytes) {
+            Ok(inflated) => serde_json::from_slice(&inflated),
+            Err(reason) => {
+                state.recorder.notice(format!(
+                    "a call to {path} was forwarded but not recorded: {reason}"
+                ));
+                return None;
+            }
+        }
+    };
+    parsed.ok().filter(Value::is_object)
 }
 
 async fn handle(state: Arc<ProxyState>, request: Request<Incoming>) -> Response<ProxyBody> {
@@ -497,46 +645,39 @@ async fn handle(state: Arc<ProxyState>, request: Request<Incoming>) -> Response<
         return handle_mcp(&state, resolved, parts, body, url, started_at_ms).await;
     }
 
-    // Calls with a JSON object body are recorded; anything else (model listings, file uploads) is relayed.
-    let call = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .filter(Value::is_object)
-        .map(|request_json| CallRecord {
-            // The call began when its head arrived, before its body was read.
-            started_at_ms,
-            clock,
-            ..CallRecord::start(&parts.method, &resolved.route.name, rest, request_json)
-        });
+    let call = PendingCall {
+        call: recordable_request(&state, &parts.headers, &body, rest).map(|request_json| {
+            CallRecord {
+                // The call began when its head arrived, before its body was read.
+                started_at_ms,
+                clock,
+                ..CallRecord::start(&parts.method, &resolved.route.name, rest, request_json)
+            }
+        }),
+        recorder: state.recorder.clone(),
+        prices: state.prices.clone(),
+        stop: state.stop.clone(),
+    };
 
     let upstream = match send_upstream(resolved, &parts, url, body).await {
         Ok(response) => response,
         Err(message) => {
-            if let Some(call) = call {
-                let mut response = Map::new();
-                response.insert("status".to_owned(), Value::from(502));
-                response.insert("upstream_error".to_owned(), Value::from(message.clone()));
-                state.recorder.record(call.into_step(
-                    response,
-                    None,
-                    TokenUsage::default(),
-                    &state.prices,
-                ));
-            }
+            call.failed(message.clone());
             return error_response(StatusCode::BAD_GATEWAY, &message);
         }
     };
 
     let status = upstream.status();
     let is_sse = is_event_stream(upstream.headers());
-    let observer = call.map(|call| {
+    let observer = call.answered().map(|call| {
         Box::new(LlmObserver {
             capture: Capture::new(call, is_sse, state.max_recorded_response_bytes),
             status,
             recorder: state.recorder.clone(),
-            prices: Arc::clone(&state.prices),
+            prices: state.prices.clone(),
         }) as Box<dyn FrameObserver>
     });
-    relayed_response(upstream, observer)
+    relayed_response(upstream, observer, &state.stop, None)
 }
 
 /// Forwards a request upstream; the error is a message for the client and the archive.
@@ -560,15 +701,18 @@ async fn send_upstream(
             format!(
                 "upstream `{}` failed: {}",
                 resolved.route.name,
-                error_chain(&err)
+                upstream_error(err)
             )
         })
 }
 
-/// The client's response: the upstream's status, headers and body, with `observer` seeing the body.
+/// The client's response: the upstream's status, headers and body, with `observer` seeing the body, which
+/// ends early if `until` resolves.
 fn relayed_response(
     upstream: reqwest::Response,
     observer: Option<Box<dyn FrameObserver>>,
+    stop: &Stop,
+    until: Option<Until>,
 ) -> Response<ProxyBody> {
     let mut response = Response::new(ProxyBody::default());
     *response.status_mut() = upstream.status();
@@ -577,6 +721,8 @@ fn relayed_response(
         upstream: reqwest::Body::from(upstream),
         observer,
         unparsed: None,
+        stop: stop.clone(),
+        until,
     }
     .boxed();
     response
@@ -591,8 +737,9 @@ pub(crate) fn is_event_stream(headers: &HeaderMap) -> bool {
 
 /// A Streamable HTTP MCP exchange: the client's POSTed messages are observed before they are forwarded,
 /// and the server's, whether a JSON body or an SSE stream (on a POST or on the GET listening stream), as
-/// they arrive. Sessions are told apart by `Mcp-Session-Id`; a server without sessions has each exchange
-/// recorded on its own.
+/// they arrive. Requests an exchange fails to answer are recorded when it ends, except where the server may
+/// still answer on another stream of the session. Sessions are told apart by `Mcp-Session-Id`; a server
+/// without sessions has each exchange recorded on its own.
 async fn handle_mcp(
     state: &ProxyState,
     resolved: &ResolvedRoute,
@@ -611,23 +758,30 @@ async fn handle_mcp(
         Some(id) => (state.mcp_session(route, id), false),
         None => (Arc::new(Mutex::new(state.new_mcp_session(route))), true),
     };
-    if parts.method == http::Method::POST
-        && let Ok(text) = std::str::from_utf8(&body)
-    {
+    let sent = (parts.method == http::Method::POST && std::str::from_utf8(&body).is_ok())
+        .then(|| body.clone());
+    let mut exchange = McpExchange {
+        session: Arc::clone(&session),
+        sent,
+        stop: state.stop.clone(),
+    };
+    if let Some(text) = exchange.sent_text() {
         lock(&session).observe(text, true, started_at_ms);
     }
     let is_delete = parts.method == http::Method::DELETE;
+    let is_listening = parts.method == http::Method::GET;
 
     let upstream = match send_upstream(resolved, &parts, url, body).await {
         Ok(response) => response,
         Err(message) => {
-            if standalone {
-                lock(&session).finish(now_ms());
-            }
+            exchange.fail(Map::new(), Ending::UpstreamError(message.clone()));
             return error_response(StatusCode::BAD_GATEWAY, &message);
         }
     };
     let status = upstream.status();
+    if status == StatusCode::NOT_FOUND {
+        exchange.fail(status_of(status), Ending::Complete);
+    }
     if let Some(id) = &session_id
         && ((is_delete && status.is_success()) || status == StatusCode::NOT_FOUND)
     {
@@ -644,20 +798,73 @@ async fn handle_mcp(
         lock(&state.mcp_sessions).insert((route.name.clone(), id.to_owned()), Arc::clone(&session));
         standalone = false;
     }
-    let body = if is_event_stream(upstream.headers()) {
+    let is_events = is_event_stream(upstream.headers());
+    let body = if is_events {
         McpBody::Events(Box::new(SseStreamTap::new(started_at_ms)))
     } else {
         McpBody::Buffered {
             bytes: Vec::new(),
             limit: state.max_recorded_response_bytes,
+            truncated: false,
         }
     };
     let observer: Box<dyn FrameObserver> = Box::new(McpObserver {
-        session,
+        exchange,
+        status,
         body,
         standalone,
     });
-    relayed_response(upstream, Some(observer))
+    // The stream a client listens on carries no answers and never ends by itself.
+    let until = (is_listening && is_events).then(|| {
+        let mut requested = state.stop.requested.clone();
+        Box::pin(async move {
+            let _ = requested.wait_for(|stop| *stop).await;
+        }) as Until
+    });
+    relayed_response(upstream, Some(observer), &state.stop, until)
+}
+
+/// One HTTP exchange of an MCP session: the message the client POSTed, whose requests it has to answer.
+/// Dropped before the server responds, it records them as given up by the client.
+struct McpExchange {
+    session: SharedSession,
+    /// The message, UTF-8, until its requests are settled one way or the other.
+    sent: Option<Bytes>,
+    stop: Stop,
+}
+
+impl McpExchange {
+    fn sent_text(&self) -> Option<&str> {
+        std::str::from_utf8(self.sent.as_deref()?).ok()
+    }
+
+    /// Records the requests of this exchange that are still unanswered, with `response` and why it ended.
+    fn fail(&mut self, mut response: Map<String, Value>, ending: Ending) {
+        response.insert("unanswered".to_owned(), Value::Bool(true));
+        ending.note(&mut response);
+        if let Some(text) = self.sent_text() {
+            lock(&self.session).fail_requests(text, &Value::Object(response), now_ms());
+        }
+        self.sent = None;
+    }
+
+    /// Leaves requests that are still unanswered to the session: another stream may answer them.
+    fn settle(&mut self) {
+        self.sent = None;
+    }
+}
+
+impl Drop for McpExchange {
+    fn drop(&mut self) {
+        if self.sent.is_some() {
+            let ending = self.stop.dropped();
+            self.fail(Map::new(), ending);
+        }
+    }
+}
+
+fn status_of(status: StatusCode) -> Map<String, Value> {
+    Map::from_iter([("status".to_owned(), Value::from(status.as_u16()))])
 }
 
 /// OTLP/HTTP: `/v1/traces` records spans; `/v1/logs` and `/v1/metrics` are accepted and ignored, so an
@@ -774,8 +981,10 @@ fn otlp_error(protobuf: bool, status: StatusCode, message: &str) -> Response<Pro
 /// how the body ended.
 trait FrameObserver: Send + Sync {
     fn frame(&mut self, bytes: &[u8], arrived_ms: i64);
-    fn finish(self: Box<Self>, client_disconnected: bool, upstream_error: Option<String>);
+    fn finish(self: Box<Self>, ending: Ending);
 }
+
+type Until = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 
 /// The client's response body. hyper's connection task polls the upstream body through it directly, so a
 /// read goes from the upstream socket to the client socket without another task in between; the bytes are
@@ -785,6 +994,8 @@ struct RecordingBody {
     observer: Option<Box<dyn FrameObserver>>,
     /// The last frame forwarded and its arrival time, observed on the next poll.
     unparsed: Option<(Bytes, i64)>,
+    stop: Stop,
+    until: Option<Until>,
 }
 
 impl RecordingBody {
@@ -797,10 +1008,10 @@ impl RecordingBody {
     }
 
     /// Tells the observer once, when the body ends, fails or is dropped unfinished.
-    fn finish(&mut self, client_disconnected: bool, upstream_error: Option<String>) {
+    fn finish(&mut self, ending: Ending) {
         self.observe_pending();
         if let Some(observer) = self.observer.take() {
-            observer.finish(client_disconnected, upstream_error);
+            observer.finish(ending);
         }
     }
 }
@@ -815,6 +1026,12 @@ impl Body for RecordingBody {
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         let this = self.get_mut();
         this.observe_pending();
+        if let Some(until) = this.until.as_mut()
+            && until.as_mut().poll(cx).is_ready()
+        {
+            this.finish(Ending::Complete);
+            return Poll::Ready(None);
+        }
         match Pin::new(&mut this.upstream).poll_frame(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Ok(frame))) => {
@@ -824,14 +1041,14 @@ impl Body for RecordingBody {
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(err))) => {
-                let message = error_chain(&err);
-                this.finish(false, Some(message.clone()));
+                let message = upstream_error(err);
+                this.finish(Ending::UpstreamError(message.clone()));
                 // An error makes hyper abort the response, so the client sees a truncated body rather than
                 // a complete-looking one.
                 Poll::Ready(Some(Err(io::Error::other(message))))
             }
             Poll::Ready(None) => {
-                this.finish(false, None);
+                this.finish(Ending::Complete);
                 Poll::Ready(None)
             }
         }
@@ -850,8 +1067,16 @@ impl Drop for RecordingBody {
     /// hyper drops the body when the client goes away mid-response. Dropping the upstream body with it
     /// closes that connection, which is what stops a provider generating (and billing) the rest, exactly
     /// as if the client had been connected to the provider directly.
+    ///
+    /// It also drops a body it has read to the end without asking for more, when the body says so itself:
+    /// one with a `content-length`, or whose last HTTP/2 frame ends the stream.
     fn drop(&mut self) {
-        self.finish(true, None);
+        let ending = if self.upstream.is_end_stream() {
+            Ending::Complete
+        } else {
+            self.stop.dropped()
+        };
+        self.finish(ending);
     }
 }
 
@@ -860,7 +1085,7 @@ struct LlmObserver {
     capture: Capture,
     status: StatusCode,
     recorder: RecorderHandle,
-    prices: Arc<PriceTable>,
+    prices: Prices,
 }
 
 impl FrameObserver for LlmObserver {
@@ -868,20 +1093,26 @@ impl FrameObserver for LlmObserver {
         self.capture.push(bytes, arrived_ms);
     }
 
-    fn finish(self: Box<Self>, client_disconnected: bool, upstream_error: Option<String>) {
+    fn finish(self: Box<Self>, ending: Ending) {
         let this = *self;
-        this.recorder.record(this.capture.finish(
-            this.status,
-            client_disconnected,
-            upstream_error,
-            &this.prices,
-        ));
+        let (step, priced) = this.capture.finish(this.status, ending, &this.prices.table);
+        if !priced
+            && step.input_tokens + step.output_tokens > 0
+            && lock(&this.prices.unpriced).insert(step.model_or_server.clone())
+        {
+            this.recorder.notice(format!(
+                "no price for model `{}`: its calls are recorded with cost 0 (add it with --prices)",
+                step.model_or_server
+            ));
+        }
+        this.recorder.record(step);
     }
 }
 
 /// Feeds the server's side of a Streamable HTTP exchange to its MCP session.
 struct McpObserver {
-    session: Arc<Mutex<McpSession>>,
+    exchange: McpExchange,
+    status: StatusCode,
     body: McpBody,
     /// Whether the session is this exchange alone (a server without sessions), ending with it.
     standalone: bool,
@@ -891,7 +1122,11 @@ enum McpBody {
     /// `text/event-stream`: each event's data is one message, observed as it is dispatched.
     Events(Box<SseStreamTap>),
     /// `application/json` (or nothing, for `202 Accepted`): observed whole at the end.
-    Buffered { bytes: Vec<u8>, limit: usize },
+    Buffered {
+        bytes: Vec<u8>,
+        limit: usize,
+        truncated: bool,
+    },
 }
 
 impl FrameObserver for McpObserver {
@@ -901,34 +1136,56 @@ impl FrameObserver for McpObserver {
                 let _ = tap.push_chunk(bytes, arrived_ms);
                 let events = tap.take_events();
                 if !events.is_empty() {
-                    let mut session = lock(&self.session);
+                    let mut session = lock(&self.exchange.session);
                     for event in events {
                         session.observe(&event.data, false, arrived_ms);
                     }
                 }
             }
-            McpBody::Buffered { bytes: kept, limit } => {
-                if kept.len() + bytes.len() <= *limit {
-                    kept.extend_from_slice(bytes);
+            McpBody::Buffered {
+                bytes: kept,
+                limit,
+                truncated,
+            } => {
+                if *truncated || kept.len() + bytes.len() > *limit {
+                    // Too large to record: note that rather than observe half of it.
+                    *truncated = true;
+                    *kept = Vec::new();
                 } else {
-                    // Too large to record: let the request go unanswered rather than observe half of it.
-                    *limit = 0;
-                    kept.clear();
+                    kept.extend_from_slice(bytes);
                 }
             }
         }
     }
 
-    fn finish(self: Box<Self>, _client_disconnected: bool, _upstream_error: Option<String>) {
+    fn finish(mut self: Box<Self>, ending: Ending) {
         let ended_at = now_ms();
-        let mut session = lock(&self.session);
-        if let McpBody::Buffered { bytes, .. } = &self.body
-            && let Ok(text) = std::str::from_utf8(bytes)
-        {
-            session.observe(text, false, ended_at);
+        match &self.body {
+            McpBody::Events(_) if !self.standalone => self.exchange.settle(),
+            McpBody::Events(_) => self.exchange.fail(Map::new(), ending),
+            McpBody::Buffered {
+                bytes, truncated, ..
+            } => {
+                let mut response = if self.status.is_success() {
+                    Map::new()
+                } else {
+                    status_of(self.status)
+                };
+                if *truncated {
+                    response.insert("body_truncated".to_owned(), Value::Bool(true));
+                }
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    lock(&self.exchange.session).observe(text, false, ended_at);
+                    // A gateway or web framework in front of the server answers in its own words.
+                    if !self.status.is_success() && !text.trim().is_empty() {
+                        response.insert("body_text".to_owned(), Value::from(text));
+                    }
+                }
+                self.exchange.fail(response, ending);
+            }
         }
         if self.standalone {
-            session.finish(ended_at);
+            lock(&self.exchange.session).finish(ended_at);
         }
     }
 }
@@ -982,15 +1239,14 @@ impl Capture {
         }
     }
 
+    /// The step of the finished call, and whether its cost is known.
     pub(crate) fn finish(
         self,
         status: StatusCode,
-        client_disconnected: bool,
-        upstream_error: Option<String>,
+        ending: Ending,
         prices: &PriceTable,
-    ) -> StepInput {
-        let mut response = Map::new();
-        response.insert("status".to_owned(), Value::from(status.as_u16()));
+    ) -> (StepInput, bool) {
+        let mut response = status_of(status);
         let (ttft_ms, usage) = match self.body {
             CapturedBody::Stream(tap) => {
                 let done = (*tap).finish(now_ms());
@@ -1036,36 +1292,30 @@ impl Capture {
                 (None, TokenUsage::default())
             }
         };
-        if client_disconnected {
-            response.insert("client_disconnected".to_owned(), Value::Bool(true));
-        }
-        if let Some(message) = upstream_error {
-            response.insert("upstream_error".to_owned(), Value::from(message));
-        }
+        ending.note(&mut response);
         self.call.into_step(response, ttft_ms, usage, prices)
     }
 }
 
 impl CallRecord {
+    /// The step of the call, and whether its cost is known.
     fn into_step(
         self,
         mut response: Map<String, Value>,
         ttft_ms: Option<u32>,
         usage: TokenUsage,
         prices: &PriceTable,
-    ) -> StepInput {
+    ) -> (StepInput, bool) {
         response.insert("route".to_owned(), Value::from(self.route));
         let tokens = |count: Option<u64>| u32::try_from(count.unwrap_or(0)).unwrap_or(u32::MAX);
         // Priced at list price when the table knows the model, unless the provider reported the cost.
-        let cost_microdollars = prices
-            .cost_microdollars(
-                &self.model,
-                &usage,
-                PricingOptions::of_request(&self.request),
-                self.started_at_ms,
-            )
-            .unwrap_or(0);
-        StepInput {
+        let cost = prices.cost_microdollars(
+            &self.model,
+            &usage,
+            PricingOptions::of_request(&self.request),
+            self.started_at_ms,
+        );
+        let step = StepInput {
             step_index: 0,
             kind: self.kind,
             name: self.name,
@@ -1075,11 +1325,12 @@ impl CallRecord {
             ttft_ms,
             input_tokens: tokens(usage.input_tokens),
             output_tokens: tokens(usage.output_tokens),
-            cost_microdollars,
+            cost_microdollars: cost.unwrap_or(0),
             replayed_from_cassette: false,
             request_json: self.request,
             response_json: Value::Object(response),
-        }
+        };
+        (step, cost.is_some())
     }
 }
 
@@ -1179,8 +1430,14 @@ fn error_response(status: StatusCode, message: &str) -> Response<ProxyBody> {
     )
 }
 
+/// Why an upstream call failed. The URL reqwest's message ends with is left out: its query may hold an API
+/// key (Gemini's `key=`), and the message goes to the client and the archive.
+pub(crate) fn upstream_error(err: reqwest::Error) -> String {
+    error_chain(&err.without_url())
+}
+
 /// `err` and its sources, since reqwest's top-level messages ("error sending request") omit the cause.
-pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     let mut message = err.to_string();
     let mut source = err.source();
     while let Some(cause) = source {
