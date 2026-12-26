@@ -961,7 +961,6 @@ fn otlp_spans_are_recorded_once_alongside_what_the_proxy_saw() {
         vec![Route::new("openai", &format!("http://{provider}")).expect("route")],
         1 << 20,
     );
-    let started = lumen_trace_recorder::now_ms();
     let (status, _, _) = harness.exchange(
         "POST",
         "/openai/v1/chat/completions",
@@ -978,6 +977,9 @@ fn otlp_spans_are_recorded_once_alongside_what_the_proxy_saw() {
         2_500 + 1_250 + 1_000,
         "priced at list price"
     );
+    // The spans are placed around the call as it was recorded: reaching the proxy may take a busy machine
+    // longer than the milliseconds between them.
+    let started = proxied.started_at_ms;
     let ended = lumen_trace_recorder::now_ms();
 
     let chat = json!({
