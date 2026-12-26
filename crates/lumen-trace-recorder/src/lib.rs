@@ -6,6 +6,7 @@
 
 pub mod daemon;
 pub mod genai;
+mod live;
 pub mod mcp;
 pub mod otlp;
 pub mod pricing;

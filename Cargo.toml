@@ -22,7 +22,7 @@ http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["http1", "server"] }
-hyper-util = { version = "0.1.21", features = ["tokio", "server-graceful"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 nix = { version = "0.32.0", default-features = false, features = ["signal"] }
 prost = "0.14.6"
 regex = "1.12"
@@ -37,6 +37,7 @@ signal-hook = "0.4.6"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = [
+  "io-util",
   "macros",
   "net",
   "rt-multi-thread",

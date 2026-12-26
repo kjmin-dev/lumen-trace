@@ -6,9 +6,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use lumen_trace_format::{Redactor, RunMetadata, StepKind, StoredStep, TraceArchive};
+use lumen_trace_format::{Redactor, RunMetadata, StepKind, StepOutcome, StoredStep, TraceArchive};
 use lumen_trace_recorder::proxy::{self, ProxyConfig, Route};
 use lumen_trace_recorder::replay::{self, Cassette};
 use lumen_trace_recorder::{RecordOutcome, Recorder};
@@ -720,7 +720,7 @@ fn stopping_ends_the_streams_mcp_clients_listen_on() {
         assert!(n > 0, "ended before the proxy stopped");
         seen.extend_from_slice(&buffer[..n]);
     }
-    let asked = std::time::Instant::now();
+    let asked = Instant::now();
     let mut harness = harness;
     let _ = harness.shutdown.take().expect("running").send(());
     client
@@ -1142,4 +1142,205 @@ fn otlp_spans_are_recorded_once_alongside_what_the_proxy_saw() {
     );
     let parents: Vec<Option<u32>> = steps.iter().map(|s| s.parent_step_index).collect();
     assert_eq!(parents, [None, Some(0), None, Some(0)]);
+}
+
+/// A provider that speaks just enough of a Realtime API over a raw WebSocket: one answer for each
+/// `response.create`, after which it waits for the next.
+fn live_provider() -> (SocketAddr, mpsc::Receiver<Vec<(String, String)>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (sender, requests) = mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("stream");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("line");
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap_or((line, ""));
+                lines.push((name.to_ascii_lowercase(), value.trim().to_owned()));
+            }
+            sender.send(lines).expect("test waits");
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: x\r\n\r\n")
+                .expect("switch");
+            let say = |stream: &mut TcpStream, event: Value| {
+                let _ = stream.write_all(&ws_frame(false, event.to_string().as_bytes()));
+            };
+            say(
+                &mut stream,
+                json!({"type": "session.created", "session": {"model": "gpt-4o"}}),
+            );
+            while let Some(message) = read_ws_frame(&mut reader) {
+                if message.get("type") != Some(&json!("response.create")) {
+                    continue;
+                }
+                say(
+                    &mut stream,
+                    json!({"type": "response.output_text.delta", "delta": "On "}),
+                );
+                say(
+                    &mut stream,
+                    json!({"type": "response.output_text.delta", "delta": "it"}),
+                );
+                if message.get("hang").is_none() {
+                    say(
+                        &mut stream,
+                        json!({"type": "response.done", "response": {
+                            "status": "completed", "usage": {"input_tokens": 1_000_000, "output_tokens": 0}
+                        }}),
+                    );
+                }
+            }
+        }
+    });
+    (addr, requests)
+}
+
+/// A whole text message in one frame, masked as a client must.
+fn ws_frame(masked: bool, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x81];
+    let bit = if masked { 0x80 } else { 0 };
+    if payload.len() < 126 {
+        frame.push(bit + payload.len() as u8);
+    } else {
+        frame.push(bit + 126);
+        frame.extend((payload.len() as u16).to_be_bytes());
+    }
+    let mask = if masked { [7, 1, 9, 4] } else { [0; 4] };
+    if masked {
+        frame.extend(mask);
+    }
+    frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    frame
+}
+
+fn read_ws_frame(reader: &mut impl BufRead) -> Option<Value> {
+    let mut head = [0; 2];
+    reader.read_exact(&mut head).ok()?;
+    let mut len = usize::from(head[1] & 0x7F);
+    if len == 126 {
+        let mut long = [0; 2];
+        reader.read_exact(&mut long).ok()?;
+        len = usize::from(u16::from_be_bytes(long));
+    }
+    let mut mask = [0; 4];
+    if head[1] & 0x80 != 0 {
+        reader.read_exact(&mut mask).ok()?;
+    }
+    let mut payload = vec![0; len];
+    reader.read_exact(&mut payload).ok()?;
+    for (i, byte) in payload.iter_mut().enumerate() {
+        *byte ^= mask[i % 4];
+    }
+    serde_json::from_slice(&payload).ok()
+}
+
+#[test]
+fn live_sessions_are_relayed_and_each_answer_recorded() {
+    let (provider, requests) = live_provider();
+    let harness = Harness::start(
+        vec![Route::new("openai", &format!("http://{provider}")).expect("route")],
+        1 << 20,
+    );
+    let mut stream = TcpStream::connect(harness.addr).expect("connect");
+    stream
+        .write_all(b"GET /openai/v1/realtime?model=secret-query HTTP/1.1\r\nhost: proxy\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-key: abc\r\nsec-websocket-version: 13\r\nsec-websocket-extensions: permessage-deflate\r\nauthorization: Bearer live-key\r\n\r\n")
+        .expect("open");
+    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut head).expect("head"), 0, "{head}");
+    }
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert!(head.contains("sec-websocket-accept: x"), "{head}");
+    let opened = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("opened");
+    assert_eq!(header(&opened, "authorization"), Some("Bearer live-key"));
+    assert_eq!(header(&opened, "sec-websocket-key"), Some("abc"));
+    assert_eq!(header(&opened, "sec-websocket-extensions"), None);
+    assert!(opened[0].0.contains("model=secret-query"));
+
+    let mut ask = |event: Value, answers: usize| -> Vec<Value> {
+        let frame = ws_frame(true, event.to_string().as_bytes());
+        // In two pieces, as a network may deliver it.
+        stream.write_all(&frame[..5]).expect("send");
+        stream.flush().expect("flush");
+        stream.write_all(&frame[5..]).expect("send");
+        (0..answers)
+            .map(|_| read_ws_frame(&mut reader).expect("answer"))
+            .collect()
+    };
+    let first = ask(json!({"type": "response.create", "n": 1}), 4);
+    assert_eq!(first[0]["type"], "session.created");
+    assert_eq!(first[3]["type"], "response.done");
+    ask(json!({"type": "response.create", "n": 2}), 3);
+    ask(json!({"type": "response.create", "hang": true}), 2);
+    for _ in 0..2 {
+        harness
+            .steps
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recorded as it ends");
+    }
+    // The client leaves in the middle of the third answer.
+    drop((reader, stream));
+    harness
+        .steps
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the cut-off answer");
+
+    let archive = harness.stop();
+    let steps = &archive.export_runs().expect("export")[0].steps;
+    assert_eq!(steps.len(), 3);
+    for step in steps {
+        assert_eq!(
+            (step.kind, step.name.as_str()),
+            (StepKind::LlmCompletion, "WS /v1/realtime")
+        );
+        assert_eq!(step.model_or_server, "gpt-4o");
+        assert_eq!(step.response["text"], "On it");
+        assert_eq!(step.response["route"], "openai");
+        assert!(step.ttft_ms.is_some());
+    }
+    assert_eq!(steps[0].request["events"][0]["n"], 1);
+    assert_eq!(steps[1].request["events"][0]["n"], 2);
+    assert_eq!(
+        (steps[0].input_tokens, steps[0].cost_microdollars),
+        (1_000_000, 2_500_000)
+    );
+    assert_eq!(steps[2].response["client_disconnected"], true);
+    assert_eq!(steps[2].outcome, Some(StepOutcome::Incomplete));
+    let exported = String::from_utf8(archive.export_bundle().expect("export")).expect("text");
+    assert!(!exported.contains("live-key") && !exported.contains("secret-query"));
+}
+
+/// Waiting for an answer in a live session is no reason to keep the proxy, but an answer under way is.
+#[test]
+fn stopping_the_proxy_ends_idle_live_sessions_at_once() {
+    let (provider, _requests) = live_provider();
+    let harness = Harness::start(
+        vec![Route::new("openai", &format!("http://{provider}")).expect("route")],
+        1 << 20,
+    );
+    let mut stream = TcpStream::connect(harness.addr).expect("connect");
+    stream
+        .write_all(b"GET /openai/v1/realtime HTTP/1.1\r\nhost: proxy\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-key: abc\r\nsec-websocket-version: 13\r\n\r\n")
+        .expect("open");
+    let mut first = [0; 12];
+    stream.read_exact(&mut first).expect("head");
+    assert_eq!(&first, b"HTTP/1.1 101");
+    let asked = Instant::now();
+    let archive = harness.stop();
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(archive.summarize_runs().expect("runs")[0].step_count, 0);
 }

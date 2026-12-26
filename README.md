@@ -62,6 +62,8 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic
 
 Routes for `openai`, `anthropic`, `openrouter` and `gemini` are built in; `--route NAME=URL` adds one (for example a local model server), and `GET /` lists them. Each call is priced at the provider's list price (`--prices FILE` adds or overrides entries, for negotiated rates or new models).
 
+Live APIs over WebSocket (OpenAI Realtime, Gemini Live) go through the same routes, for example with `baseURL` `ws://127.0.0.1:8787/openai/v1`. Each answer in a session is a step; sound is left out.
+
 Streamable HTTP MCP servers go behind the proxy too: `--mcp-route weather=http://127.0.0.1:3000/mcp` records every session with the server, and the MCP client connects to `http://127.0.0.1:8787/weather` instead.
 
 If the agent is instrumented with OpenTelemetry, send its spans to the same proxy. GenAI and MCP spans become steps in the run, and calls the proxy or an MCP relay already recorded are not recorded twice:

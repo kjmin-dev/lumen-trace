@@ -60,6 +60,8 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic
 
 `openai`, `anthropic`, `openrouter`, `gemini` 라우트가 내장되어 있고, `--route NAME=URL`로 로컬 모델 서버 등을 추가할 수 있으며 `GET /`로 목록을 볼 수 있습니다. 각 호출의 비용은 공급자 정가로 계산하며, `--prices FILE`로 협상 단가나 새 모델 가격을 추가·대체할 수 있습니다.
 
+WebSocket을 쓰는 라이브 API(OpenAI Realtime, Gemini Live)도 같은 라우트를 사용합니다. 예를 들어 `baseURL`을 `ws://127.0.0.1:8787/openai/v1`로 지정합니다. 세션 안의 답변마다 스텝 하나로 기록하고, 음성 데이터는 저장하지 않습니다.
+
 Streamable HTTP MCP 서버도 프록시 뒤에 둘 수 있습니다. `--mcp-route weather=http://127.0.0.1:3000/mcp`를 주면 서버와의 세션을 모두 기록하며, MCP 클라이언트는 `http://127.0.0.1:8787/weather`에 연결합니다.
 
 에이전트가 OpenTelemetry로 계측되어 있다면 스팬도 같은 프록시로 보냅니다. GenAI·MCP 스팬이 run의 스텝이 되며, 프록시나 MCP 릴레이가 이미 기록한 호출은 중복 기록하지 않습니다:
