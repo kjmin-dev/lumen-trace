@@ -14,6 +14,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 mod chunking;
+mod prefix;
+mod spans;
+
+use prefix::PrefixHasher;
+use spans::SpanReader;
 
 /// Version 2 added the `chunks` table and the `chunked` blob codec. Opening a version 1 archive upgrades
 /// it in place (the change is additive); archives newer than this build are refused.
@@ -248,14 +253,14 @@ pub fn compute_cassette_key(kind: StepKind, target: &str, canonical_request: &Va
     cassette_key(kind.as_str(), target, canonical_request)
 }
 
+/// What a cassette key covers besides the canonical request, which follows it.
+fn cassette_key_target(kind: &str, target: &str) -> String {
+    format!("{kind}:{target}:")
+}
+
 fn cassette_key(kind: &str, target: &str, canonical_request: &Value) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(kind.as_bytes());
-    hasher.update(b":");
-    hasher.update(target.as_bytes());
-    hasher.update(b":");
     // Stream the canonical text into the hash rather than materializing it: requests run to megabytes.
-    let mut sink = BufferedHasher::new(hasher);
+    let mut sink = BufferedHasher::new(Sha256::new_with_prefix(cassette_key_target(kind, target)));
     write_canonical_json(canonical_request, &mut sink);
     sink.finish()
 }
@@ -282,9 +287,27 @@ fn encode_leaf(raw: &[u8]) -> Result<(BlobCodec, Vec<u8>), TraceFormatError> {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
+        out.push(HEX[usize::from(byte >> 4)].into());
+        out.push(HEX[usize::from(byte & 15)].into());
+    }
+    out
+}
+
+/// The bytes of a digest written by [`hex_encode`].
+fn hex_decode(digest: &str) -> RawDigest {
+    let nibble = |b: u8| {
+        if b <= b'9' {
+            b.wrapping_sub(b'0')
+        } else {
+            b.wrapping_sub(b'a' - 10)
+        }
+    };
+    let mut out = [0; 32];
+    for (byte, pair) in out.iter_mut().zip(digest.as_bytes().as_chunks::<2>().0) {
+        *byte = nibble(pair[0]) << 4 | (nibble(pair[1]) & 15);
     }
     out
 }
@@ -823,7 +846,7 @@ impl TraceArchive {
             return Ok(None);
         };
         decode_verified_blob(digest, &codec, raw_size, payload, &mut |chunk, out| {
-            self.append_verified_chunk(chunk, out)
+            self.append_verified_chunk(&hex_encode(chunk), out)
         })
         .map(Some)
     }
@@ -1169,15 +1192,10 @@ impl TraceArchive {
         let mut report = IntegrityReport::default();
         self.verify_structure()?;
         let calls = self.recorded_calls()?;
-        let check_calls = |digest: &str, request: &[u8]| {
-            calls
-                .get(digest)
-                .map_or(Ok(()), |calls| verify_cassette_keys(calls, request))
-        };
         // Every chunk on its own first, so a damaged chunk no blob references is still reported. Verified
         // chunk bytes are kept (up to a memory budget) so reassembling the blobs that share them below
         // costs a copy, not another inflate and hash per reference.
-        let mut verified_chunks: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut verified_chunks: HashMap<RawDigest, Vec<u8>> = HashMap::new();
         let mut cached_bytes = 0_usize;
         let mut cache_complete = true;
         self.for_each_row_batch("chunks", |batch| {
@@ -1189,7 +1207,7 @@ impl TraceArchive {
                 report.chunks += 1;
                 if cached_bytes + bytes.len() <= VERIFY_CHUNK_CACHE_BYTES {
                     cached_bytes += bytes.len();
-                    verified_chunks.insert(row.digest.clone(), bytes);
+                    verified_chunks.insert(hex_decode(&row.digest), bytes);
                 } else {
                     cache_complete = false;
                 }
@@ -1202,21 +1220,7 @@ impl TraceArchive {
             // so blobs verify in parallel without touching SQLite. Otherwise they fall back to reading the
             // uncached chunks, which needs this thread's connection.
             let decoded: Vec<Result<usize, TraceFormatError>> = if cache_complete {
-                parallel_map(batch, |row| {
-                    decode_verified_blob(
-                        &row.digest,
-                        &row.codec,
-                        row.raw_size,
-                        row.payload.clone(),
-                        &mut |chunk, out| {
-                            Ok(verified_chunks
-                                .get(chunk)
-                                .map(|bytes| out.extend_from_slice(bytes))
-                                .is_some())
-                        },
-                    )
-                    .and_then(|bytes| check_calls(&row.digest, &bytes).map(|()| bytes.len()))
-                })
+                verify_alike(batch, &verified_chunks, &calls)
             } else {
                 batch
                     .iter()
@@ -1231,10 +1235,13 @@ impl TraceArchive {
                                     out.extend_from_slice(bytes);
                                     Ok(true)
                                 }
-                                None => self.append_verified_chunk(chunk, out),
+                                None => self.append_verified_chunk(&hex_encode(chunk), out),
                             },
                         )
-                        .and_then(|bytes| check_calls(&row.digest, &bytes).map(|()| bytes.len()))
+                        .and_then(|bytes| {
+                            let calls = calls.get(&row.digest).map_or(&[][..], Vec::as_slice);
+                            verify_cassette_keys(calls, &bytes).map(|()| bytes.len())
+                        })
                     })
                     .collect()
             };
@@ -1769,7 +1776,116 @@ struct RecordedCall {
 }
 
 /// Checks the key of every call that sent `request` against the request itself.
+/// Verifies `batch`'s blobs, whose chunks are all in `chunks`, and the cassette keys of the calls that sent
+/// them. Payloads that begin alike are taken one after another, so that a session's requests, each of which
+/// repeats the one before, are hashed for what is new in them. Whatever is not in order is verified again
+/// the plain way, which tells what is wrong.
+fn verify_alike(
+    batch: &[StoredRow],
+    chunks: &HashMap<RawDigest, Vec<u8>>,
+    calls: &HashMap<String, Vec<RecordedCall>>,
+) -> Vec<Result<usize, TraceFormatError>> {
+    /// Rows a worker takes at a time: enough for neighbours to share beginnings, few enough to balance.
+    const NEIGHBOURS: usize = 32;
+    // Manifests in order put those that share their first chunks next to each other.
+    let mut order: Vec<usize> = (0..batch.len()).collect();
+    order.sort_unstable_by_key(|i| &batch[*i].payload);
+    let groups: Vec<&[usize]> = order.chunks(NEIGHBOURS).collect();
+    let verified = parallel_map(&groups, |group| {
+        let (mut payloads, mut reader) = (PrefixHasher::default(), KeyReader::default());
+        group
+            .iter()
+            .map(|i| verify_after(&batch[*i], chunks, calls, &mut payloads, &mut reader))
+            .collect::<Vec<_>>()
+    });
+    let mut results: Vec<(usize, _)> = order
+        .iter()
+        .copied()
+        .zip(verified.into_iter().flatten())
+        .collect();
+    results.sort_unstable_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Verifies one row of [`verify_alike`], continuing the hashes of the rows before it.
+fn verify_after(
+    row: &StoredRow,
+    chunks: &HashMap<RawDigest, Vec<u8>>,
+    calls: &HashMap<String, Vec<RecordedCall>>,
+    payloads: &mut PrefixHasher,
+    reader: &mut KeyReader,
+) -> Result<usize, TraceFormatError> {
+    let calls = calls.get(&row.digest).map_or(&[][..], Vec::as_slice);
+    if row.codec == BlobCodec::Chunked.as_str() {
+        let (manifest, extra) = row.payload.as_chunks::<32>();
+        let parts: Option<Vec<&[u8]>> = manifest
+            .iter()
+            .map(|chunk| chunks.get(chunk).map(Vec::as_slice))
+            .collect();
+        if let Some(parts) = parts
+            && !manifest.is_empty()
+            && extra.is_empty()
+            && u64::try_from(row.raw_size).ok() == Some(parts.iter().map(|p| p.len() as u64).sum())
+        {
+            let digest = payloads.digest(parts);
+            reader.spans.departs(payloads.shared());
+            if hex_encode(&digest) == row.digest
+                && calls
+                    .iter()
+                    .all(|call| has_cassette_key(call, payloads.text(), reader))
+            {
+                return Ok(payloads.text().len());
+            }
+        }
+    }
+    let payload = decode_verified_blob(
+        &row.digest,
+        &row.codec,
+        row.raw_size,
+        row.payload.clone(),
+        &mut |chunk, out| {
+            Ok(chunks
+                .get(chunk)
+                .map(|bytes| out.extend_from_slice(bytes))
+                .is_some())
+        },
+    )?;
+    verify_cassette_keys(calls, &payload)?;
+    Ok(payload.len())
+}
+
+/// Recomputes cassette keys from the text of requests, remembering what they have in common.
+#[derive(Default)]
+struct KeyReader {
+    spans: SpanReader,
+    keys: PrefixHasher,
+}
+
+/// Whether the text of `request` shows `call`'s kind and key to be right, without parsing it.
+fn has_cassette_key(call: &RecordedCall, request: &[u8], reader: &mut KeyReader) -> bool {
+    if StepKind::parse(&call.kind).as_str() != call.kind {
+        return false;
+    }
+    let Some(spans) = reader.spans.canonical_spans(request) else {
+        return false;
+    };
+    let target = cassette_key_target(&call.kind, &call.target);
+    let text = spans.into_iter().map(|span| &request[span]);
+    hex_encode(
+        &reader
+            .keys
+            .digest([target.as_bytes()].into_iter().chain(text)),
+    ) == call.cassette_key
+}
+
 fn verify_cassette_keys(calls: &[RecordedCall], request: &[u8]) -> Result<(), TraceFormatError> {
+    if calls
+        .iter()
+        .all(|call| has_cassette_key(call, request, &mut KeyReader::default()))
+    {
+        return Ok(());
+    }
+    // The key is wrong, or the request needs parsing to tell.
     let parsed: Value = serde_json::from_slice(request)?;
     for call in calls {
         let inconsistent = |reason: String| TraceFormatError::InconsistentStep {
@@ -1836,8 +1952,11 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
     slots.into_iter().flatten().collect()
 }
 
+/// A SHA-256 digest as manifests list it.
+type RawDigest = [u8; 32];
+
 /// Appends the verified bytes of the chunk named by a digest to a buffer; `Ok(false)` if no such chunk.
-type ChunkResolver<'a> = dyn FnMut(&str, &mut Vec<u8>) -> Result<bool, TraceFormatError> + 'a;
+type ChunkResolver<'a> = dyn FnMut(&RawDigest, &mut Vec<u8>) -> Result<bool, TraceFormatError> + 'a;
 
 /// Decodes a stored blob and proves it is the payload its key names: the codec must be known, the
 /// payload must decode to exactly `raw_size` bytes with nothing left over, and those bytes must hash to
@@ -1869,12 +1988,13 @@ fn decode_verified_blob(
             }
             let mut out =
                 Vec::with_capacity(usize::try_from(expected_len).unwrap_or(0).min(1 << 24));
-            for chunk_digest in payload.as_chunks::<32>().0.iter().map(|d| hex_encode(d)) {
-                match resolve_chunk(&chunk_digest, &mut out) {
+            for chunk_digest in payload.as_chunks::<32>().0 {
+                let name = || hex_encode(chunk_digest);
+                match resolve_chunk(chunk_digest, &mut out) {
                     Ok(true) => {}
-                    Ok(false) => return Err(corrupt(format!("chunk `{chunk_digest}` is missing"))),
+                    Ok(false) => return Err(corrupt(format!("chunk `{}` is missing", name()))),
                     Err(err) if err.is_integrity_failure() => {
-                        return Err(corrupt(format!("chunk `{chunk_digest}`: {err}")));
+                        return Err(corrupt(format!("chunk `{}`: {err}", name())));
                     }
                     Err(err) => return Err(err),
                 }
