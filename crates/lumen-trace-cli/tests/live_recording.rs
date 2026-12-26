@@ -544,6 +544,7 @@ fn an_unmodified_agent_session_is_recorded_into_one_run() {
 
     let stream = &steps[2];
     assert_eq!(stream.response["status"], 200);
+    assert_eq!(stream.response["route"], "openai");
     assert_eq!(stream.response["text"], "Hello world");
     assert_eq!(
         stream.response["events"].as_array().expect("events").len(),

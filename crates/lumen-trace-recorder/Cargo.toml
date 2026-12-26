@@ -1,6 +1,6 @@
 [package]
 name = "lumen-trace-recorder"
-description = "Live recording into .trace archives: the LLM and MCP HTTP proxy, the OTLP GenAI span receiver, and the MCP stdio relay."
+description = "Live recording into .trace archives: the LLM and MCP HTTP proxy, the OTLP GenAI span receiver, the MCP stdio relay, and the daemon that runs live forks."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 bytes.workspace = true
 flate2.workspace = true
+getrandom.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true

@@ -8,6 +8,7 @@
 | Store traces as plain newline-delimited JSON (`.jsonl`)                           | Rejected     | Repeated system prompts across 40 agent turns duplicate megabytes of text and require O(N) scans to seek or fork                              |
 | Single-file SQLite WAL archive (`.trace`) with content-addressed compressed blobs | Adopted      | Inspectable with standard `sqlite3`, deduplicates repeated prompt prefixes via SHA-256, and commits atomically                                |
 | Instrument only via language-specific SDK wrappers                                | Insufficient | Misses external MCP servers (`stdio` / HTTP) and polyglot subprocesses; combine zero-code HTTP/MCP wiretaps with `@lumen-trace/core` fork SDK |
+| Call providers for a live fork from the browser                                   | Rejected     | The page would need the user's API keys; `lumen-trace serve` keeps them in its own process and writes the fork into the archive itself        |
 | Silent fallback to live LLM call when pre-fork request changes                    | Rejected     | Masks non-determinism bugs; steps `< forkStepIndex` fail fast with `ReplayDivergenceError` unless explicitly unlocked                         |
 
 ## 2. Core principles
@@ -37,11 +38,18 @@ Agent / host process                         lumen-trace (Rust single binary)
                                             │ Flight Deck console (React 19 + Vite)    │
                                             │ - readTraceArchive over sql.js (WASM)    │
                                             │ - @lumen-ticks/core latency pane         │
-                                            │ - fork-point scrubber (ForkSession)      │
+                                            │ - fork-point scrubber                    │
+                                            │ - fork editor and step comparison        │
+                                            └────────────────────┬─────────────────────┘
+                                                                 │ /api/ (bearer token)
+                                                                 ▼
+                                            ┌──────────────────────────────────────────┐
+                                            │ lumen-trace serve: one archive           │──▶ LLM API
+                                            │   fork = cassette 0..N + live step N     │    (step N only)
                                             └──────────────────────────────────────────┘
 ```
 
-`lumen-trace-proxy` holds the protocol state machines and does no I/O; `lumen-trace-recorder` owns the sockets, the child process, the OTLP decoder, the price table and the writer thread; `lumen-trace-format` owns the archive. `@lumen-trace/core` reads archives and bundles and replays cassettes in TypeScript, and the `lumen_trace` Python package ([`python/`](../python)) does the same in Python.
+`lumen-trace-proxy` holds the protocol state machines and does no I/O; `lumen-trace-recorder` owns the sockets, the child process, the OTLP decoder, the price table, the writer thread and the fork daemon; `lumen-trace-format` owns the archive. `@lumen-trace/core` reads archives and bundles and replays cassettes in TypeScript, and the `lumen_trace` Python package ([`python/`](../python)) does the same in Python.
 
 ## 4. `.trace` SQLite schema (version 2)
 
@@ -103,10 +111,15 @@ MCP is bidirectional: the client sends `tools/call`, `resources/read` and the re
 **`lumen-trace proxy`.** A hyper HTTP/1.1 server routes `/{name}/…` to an upstream (`openai`, `anthropic`, `openrouter`, `gemini` built in; `--route NAME=URL` adds or replaces one) through reqwest with rustls, HTTP/2 and connection pooling. Hop-by-hop headers and `accept-encoding` are dropped so the upstream answers uncompressed and the recorder can read it; everything else, including the API key, is forwarded and never stored. Redirects are returned to the client, not followed. The response body is a `RecordingBody` that polls the upstream directly: each frame is handed to hyper first and given to an observer on the next poll (an `SseStreamTap` for event streams, a buffer for anything else, up to 64 MiB), so recording adds no copy or task hop to the forwarding path. A call is recorded when its body is a JSON object; when the client stops reading, the body is dropped, which closes the upstream connection, and the call is still recorded with `client_disconnected`. An upstream that cannot be reached becomes a 502 with a JSON error, and is recorded with `upstream_error`. Request bodies over 64 MiB are refused with 413 before anything is sent upstream. The recorded step is named `METHOD path`, with the model from the body (or the Gemini path), TTFT and token usage from the stream, and the cost from the price table (section 5.4); it is an `embedding` for `/embeddings`, `:embedContent` and `:batchEmbedContents`, and an `llm_completion` otherwise. Its response payload is an envelope:
 
 ```json
-{ "status": 200, "text": "assembled deltas", "events": [{ "event": "…", "data": {} }] }
+{
+  "status": 200,
+  "route": "openai",
+  "text": "assembled deltas",
+  "events": [{ "event": "…", "data": {} }]
+}
 ```
 
-for event streams, or `{ "status": 200, "body": {} }` (`body_text` if the body is not JSON, `body_truncated` past the limit) otherwise, plus `client_disconnected` or `upstream_error` when they apply.
+for event streams, or `{ "status": 200, "route": "openai", "body": {} }` (`body_text` if the body is not JSON, `body_truncated` past the limit) otherwise, plus `client_disconnected` or `upstream_error` when they apply.
 
 **Streamable HTTP MCP (`--mcp-route NAME=URL`).** Requests to `/NAME` go to the server's MCP endpoint with the same forwarding rules, and each JSON-RPC message is observed by an `McpTap` per MCP session, keyed by route and `Mcp-Session-Id`; the header is forwarded but never stored. A POST without a session id (normally `initialize`) gets a session of its own, registered under the id the server's response assigns. Responses that are event streams are observed event by event as they pass; JSON responses when complete. A successful DELETE, or a 404 for the session, ends it, as does stopping the proxy; requests still unanswered then are recorded as unanswered (below). Steps are named `mcp://NAME` and have the same shape as the stdio relay's.
 
@@ -140,6 +153,36 @@ The request keeps what a replay must match: operation, provider, model, system i
 
 One call is often seen twice: the proxy records an LLM call its SDK also reports as a span, and an MCP request can be reported by the client's and the server's instrumentation, or recorded by a relay as well. Span steps are therefore written with a same-call rule after a grace period (2 s): a step of the same kind for the same model or server, with the same name for MCP and tool steps, starting and ending within 1 s, and with equal token counts when both have them, means the call is already recorded. The receiver also remembers span ids, so an exporter retrying a batch records nothing twice, and keeps one of each client/server pair of MCP spans for the same request (a server span is the child of the client span that sent it).
 
+### 5.6 Live forks (`lumen-trace serve`)
+
+`lumen-trace serve ARCHIVE` ([`daemon.rs`](../crates/lumen-trace-recorder/src/daemon.rs)) is the console's back end for one archive:
+
+| Request           | Answer                                                                                                                                 |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/status` | the archive's name, and each route with its upstream, the environment variable its key comes from and whether that is set; never a key |
+| `GET /api/bundle` | every run, in the layout `lumen-trace export` writes                                                                                   |
+| `POST /api/forks` | `{parentRunId, forkStepIndex, cassetteKey, route, request}`; `201` with the recorded fork as `{run}`                                   |
+
+Errors are `{error: {type, message}}`.
+
+**One step runs live.** Forking at `N` copies steps `0..N` from the cassette, sends the edited request as step `N` and stops there. What an agent would do next depends on code the archive does not hold, so continuing past `N` takes the agent itself, through `ForkSession`. Only model calls the proxy recorded can be run: their step name holds the API path (`POST /v1/messages`). MCP and tool steps have side effects and no server to ask, and calls known only from spans have no wire request.
+
+**Recorded as the proxy records.** The daemon calls the provider with the proxy's HTTP client, reads the answer through the same `Capture`, and prices it from the same table, so a fork's step and its parent's differ only in what the model did. A provider's error answer (a rejected tool schema, say) is recorded like any other, as is an answer that breaks off, with `upstream_error`. An upstream that cannot be reached leaves no fork.
+
+**All or nothing.** `fork_run_with_step` writes the run, the copied prefix and the live step in one immediate transaction, after the call: no reader ever sees a fork without its step, and one that failed or was cancelled leaves nothing behind. Cancelling closes the connection, which drops the call and the provider connection with it. `cassetteKey` names the parent step the edit started from; it is checked before the call and again in the transaction, because a recorder that stops renumbers its run, and the index could by then mean another call (`409 fork_point_changed`).
+
+**Security.** A fork spends money with the user's key, and an archive may come from someone else:
+
+- Every `/api/` request needs a bearer token of 256 random bits, made on each start and compared in constant time. It reaches the console in the printed link's fragment, which browsers do not send to servers; the console moves it to the tab's session storage and clears the address bar. Any origin may ask (`Access-Control-Allow-Origin: *`), since the token rather than the origin grants access and no browser attaches it by itself.
+- Keys come from the environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`; `--api-key-env ROUTE=VARIABLE` for others) and go only to their route's upstream, in the header its API expects.
+- The API path comes from the archive, so the URL built from it must keep the upstream's origin and base path and carry no query. Redirects are not followed.
+
+Recordings leave out headers and query strings, so the daemon supplies the ones an API needs: `anthropic-version`, and `alt=sse` for Gemini's `streamGenerateContent`. A beta header has to be given again with `--header ROUTE=NAME:VALUE`. The proxy records the route's name in the response (`route`), which leaves cassette keys unchanged and lets the console preselect it.
+
+### 5.7 Comparing a fork with its parent
+
+`compareFork` in `@lumen-trace/core` pairs a fork's live step with the recording it replaced. When the parent is itself a fork that only copied that step, it follows the lineage back to the live recording, since copies have no cost or duration. `readModelAnswer` reads text, tool calls and errors out of every recorded response shape: JSON bodies and event streams of OpenAI chat and Responses, Anthropic and Gemini, joining tool arguments that were streamed in fragments. Tool calls are aligned by name and order and their arguments compared as JSON, so key order never counts as a change; array items are aligned before they are compared, so an added message or tool is one addition. Texts are aligned by line, then by word inside changed lines. The alignment table is capped at 4 million cells, past which the differing middle counts as replaced, so a comparison never stalls the page.
+
 ## 6. Measurement gates
 
 `mise run gates` runs every gate in a release build and exits non-zero if one misses its target: [`crates/lumen-trace-gates`](../crates/lumen-trace-gates) for the Rust gates and [`scripts/gate-prefix-replay.mjs`](../scripts/gate-prefix-replay.mjs) for `ForkSession`. Workloads are deterministic and built from a frozen corpus of this repository's own prose and source code (`crates/lumen-trace-gates/corpus/`), so payloads carry real-text entropy and every run sees identical bytes. The coding-agent session resends a 16 KiB system prompt plus tool definitions and the full, growing conversation on every turn, and each MCP `tools/call` returns 1.5–4.5 KB of source code that later requests carry as a `tool_result`; its LLM requests reach 145 KB.
@@ -158,4 +201,4 @@ Notes on reading these numbers:
 - The pass-through gate runs the real proxy in process ([`loopback.rs`](../crates/lumen-trace-gates/src/loopback.rs)): a loopback provider writes each event with its send time in nanoseconds, a raw-TCP client reads the same stream directly and through the proxy, alternating, and every event's latency is its arrival time minus its send time. The provider paces events 500 µs apart, as tokens arrive in practice, so the gate measures the per-event cost of an idle path rather than a queue. The gate also requires that every proxied call was recorded.
 - Timing gates are sensitive to other load on the machine: with other processes saturating cores (load average 20 on 8 cores), the pass-through p99 has been seen above 0.4 ms in single runs on this branch and on the previous release alike, while the added median stayed at 0.05–0.06 ms. Compare medians, and rerun on a quiet machine before reading a p99 miss as a regression. Before the string-escaping scan of section 4.2, the archive lookup median was 3.3–3.5 ms and its p99 had been seen above 5 ms under such load.
 - Fork p99 is set by SQLite WAL checkpoints, which fsync roughly once every few forks; the median fork commits in 0.14 ms.
-- The compression gate is deterministic and is enforced on every CI run by `cargo test` (`compression_gate_holds`). The timing gates target dedicated Apple M-series hardware; CI runs them on a shared macOS arm64 runner and reports the results in the job summary without blocking.
+- The compression gate is deterministic and is enforced on every CI run by `cargo test` (`compression_gate_holds`). The timing gates target dedicated Apple M-series hardware; the [`gates.yml`](../.github/workflows/gates.yml) workflow runs them on a shared macOS arm64 runner after each push to `main`, or on any branch when started by hand, and reports the results in the job summary. It is separate from CI, so a shortage of macOS runners never fails a pull request.

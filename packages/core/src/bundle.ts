@@ -142,6 +142,11 @@ function run(value: unknown, path: string): TraceRun {
   };
 }
 
+/** Validates one run in the bundle's layout, such as the fork `lumen-trace serve` answers with. */
+export function parseTraceRun(input: unknown): TraceRun {
+  return run(input, '$');
+}
+
 /**
  * Validates the JSON written by `lumen-trace export` (already parsed with `JSON.parse`) and returns it
  * typed. Throws `TraceBundleError` naming the first offending field, so a hand-edited or truncated file

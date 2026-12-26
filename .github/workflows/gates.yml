@@ -1,0 +1,43 @@
+name: Measurement gates
+
+# Kept out of ci.yml and off pull requests: GitHub cancels a job that gets no macOS runner within 15
+# minutes, and `continue-on-error` does not cover that, so a shortage of runners would fail CI. To measure a
+# branch, start this workflow on it by hand.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: gates-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MISE_AUTO_INSTALL: 'false'
+
+jobs:
+  gates:
+    # Timing gates target dedicated Apple M-series hardware; shared runners are noisier, so this job reports
+    # the numbers without failing. The deterministic compression gate is enforced by `cargo test` in CI.
+    name: macOS arm64 (informational)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust node pnpm
+      - uses: Swatinem/rust-cache@v2
+      - run: mise run gates 2>&1 | tee gates.txt
+      - if: always()
+        run: |
+          {
+            echo '### Measurement gates'
+            echo '```'
+            grep -E '^(\[gates\] )?(PASS|FAIL|    )' gates.txt || cat gates.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -17,6 +17,7 @@ export {
 } from './archive.js';
 export {
   parseTraceBundle,
+  parseTraceRun,
   TRACE_BUNDLE_FORMAT,
   TRACE_BUNDLE_VERSION,
   type TraceBundle,
@@ -30,6 +31,28 @@ export {
   type ForkSessionOptions,
   ReplayDivergenceError,
 } from './cassette.js';
+export {
+  compareFork,
+  compareSteps,
+  diffJson,
+  type DiffKind,
+  diffText,
+  type JsonChange,
+  type StepComparison,
+  type TextSegment,
+  type ToolCallChange,
+} from './diff.js';
+export {
+  formatPath,
+  type JsonPath,
+  liveCallPath,
+  type ModelAnswer,
+  type PromptSlot,
+  readModelAnswer,
+  replaceAt,
+  systemPromptSlots,
+  type ToolCall,
+} from './llm.js';
 export type {
   JsonPrimitive,
   JsonValue,

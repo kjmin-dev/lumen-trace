@@ -106,6 +106,15 @@ impl Route {
         Ok(route)
     }
 
+    /// The client for this route's upstream: one of `clients`, which [`Clients::new`] makes.
+    pub(crate) fn client(&self, clients: &Clients) -> reqwest::Client {
+        if self.is_loopback() {
+            clients.direct.clone()
+        } else {
+            clients.default.clone()
+        }
+    }
+
     fn is_loopback(&self) -> bool {
         let Ok(url) = reqwest::Url::parse(&self.upstream) else {
             return false;
@@ -170,7 +179,7 @@ impl Default for ProxyConfig {
     }
 }
 
-type ProxyBody = BoxBody<Bytes, io::Error>;
+pub(crate) type ProxyBody = BoxBody<Bytes, io::Error>;
 
 struct ResolvedRoute {
     route: Route,
@@ -237,47 +246,39 @@ impl SpanMemory {
     }
 }
 
-/// Serves `listener` until `shutdown` resolves, then stops accepting and waits up to the configured drain
-/// timeout for open connections to finish their calls. Every call is recorded through `recorder` as it
-/// completes.
-pub async fn serve(
-    listener: TcpListener,
-    config: ProxyConfig,
-    recorder: RecorderHandle,
-    shutdown: impl Future<Output = ()>,
-) -> io::Result<()> {
-    let client = |direct: bool| {
-        let builder = reqwest::Client::builder()
-            .tcp_nodelay(true)
-            // Redirects belong to the application, exactly as without the proxy.
-            .redirect(reqwest::redirect::Policy::none());
-        // A loopback upstream must never be sent through an `HTTPS_PROXY` from the environment.
-        let builder = if direct { builder.no_proxy() } else { builder };
-        builder.build().map_err(io::Error::other)
-    };
-    let (direct, default) = (client(true)?, client(false)?);
-    let state = Arc::new(ProxyState {
-        routes: config
-            .routes
-            .into_iter()
-            .map(|route| ResolvedRoute {
-                client: if route.is_loopback() {
-                    direct.clone()
-                } else {
-                    default.clone()
-                },
-                route,
-            })
-            .collect(),
-        max_request_bytes: config.max_request_bytes,
-        max_recorded_response_bytes: config.max_recorded_response_bytes,
-        recorder,
-        prices: config.prices,
-        otlp_grace: config.otlp_grace,
-        mcp_sessions: Mutex::new(HashMap::new()),
-        spans: Mutex::new(SpanMemory::default()),
-    });
+/// HTTP clients for upstreams, with pooled connections.
+pub(crate) struct Clients {
+    /// For loopback upstreams, which must never be sent through an `HTTPS_PROXY` from the environment.
+    direct: reqwest::Client,
+    default: reqwest::Client,
+}
 
+impl Clients {
+    pub(crate) fn new() -> io::Result<Self> {
+        let builder = || {
+            reqwest::Client::builder()
+                .tcp_nodelay(true)
+                // Redirects belong to the application, exactly as without the proxy.
+                .redirect(reqwest::redirect::Policy::none())
+        };
+        Ok(Self {
+            direct: builder().no_proxy().build().map_err(io::Error::other)?,
+            default: builder().build().map_err(io::Error::other)?,
+        })
+    }
+}
+
+/// Answers HTTP/1.1 requests on `listener` with `handler` until `shutdown` resolves, then stops accepting
+/// and waits up to `drain_timeout` for open connections to finish. A client that hangs up drops the
+/// handler's future.
+pub(crate) async fn serve_connections<F>(
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()>,
+    drain_timeout: Duration,
+    handler: impl Fn(Request<Incoming>) -> F + Clone + Send + 'static,
+) where
+    F: Future<Output = Response<ProxyBody>> + Send + 'static,
+{
     let graceful = GracefulShutdown::new();
     tokio::pin!(shutdown);
     loop {
@@ -290,10 +291,10 @@ pub async fn serve(
                 };
                 // Tokens are small writes; Nagle's algorithm would hold them back for the ACK of the last.
                 let _ = stream.set_nodelay(true);
-                let state = Arc::clone(&state);
+                let handler = handler.clone();
                 let service = service_fn(move |request| {
-                    let state = Arc::clone(&state);
-                    async move { Ok::<_, Infallible>(handle(state, request).await) }
+                    let response = handler(request);
+                    async move { Ok::<_, Infallible>(response.await) }
                 });
                 let connection = http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service);
@@ -306,7 +307,42 @@ pub async fn serve(
         }
     }
     drop(listener);
-    let _ = tokio::time::timeout(config.drain_timeout, graceful.shutdown()).await;
+    let _ = tokio::time::timeout(drain_timeout, graceful.shutdown()).await;
+}
+
+/// Serves `listener` until `shutdown` resolves, then stops accepting and waits up to the configured drain
+/// timeout for open connections to finish their calls. Every call is recorded through `recorder` as it
+/// completes.
+pub async fn serve(
+    listener: TcpListener,
+    config: ProxyConfig,
+    recorder: RecorderHandle,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let clients = Clients::new()?;
+    let state = Arc::new(ProxyState {
+        routes: config
+            .routes
+            .into_iter()
+            .map(|route| ResolvedRoute {
+                client: route.client(&clients),
+                route,
+            })
+            .collect(),
+        max_request_bytes: config.max_request_bytes,
+        max_recorded_response_bytes: config.max_recorded_response_bytes,
+        recorder,
+        prices: config.prices,
+        otlp_grace: config.otlp_grace,
+        mcp_sessions: Mutex::new(HashMap::new()),
+        spans: Mutex::new(SpanMemory::default()),
+    });
+
+    let handler = {
+        let state = Arc::clone(&state);
+        move |request| handle(Arc::clone(&state), request)
+    };
+    serve_connections(listener, shutdown, config.drain_timeout, handler).await;
     // MCP sessions the client never ended: their pending requests go unanswered.
     let sessions: Vec<_> = lock(&state.mcp_sessions).drain().map(|(_, s)| s).collect();
     let ended_at = now_ms();
@@ -379,13 +415,30 @@ impl ProxyState {
 }
 
 /// A call being recorded: what the client asked, and when.
-struct CallRecord {
+pub(crate) struct CallRecord {
     name: String,
+    /// The route the call took, recorded with its response so a fork can take it again.
+    route: String,
     kind: StepKind,
     model: String,
     request: Value,
     started_at_ms: i64,
     clock: Instant,
+}
+
+impl CallRecord {
+    /// The record of a call to `path` on `route` that starts now.
+    pub(crate) fn start(method: &http::Method, route: &str, path: &str, request: Value) -> Self {
+        Self {
+            name: format!("{method} {path}"),
+            route: route.to_owned(),
+            kind: kind_of(path),
+            model: model_of(&request, path).unwrap_or_else(|| route.to_owned()),
+            request,
+            started_at_ms: now_ms(),
+            clock: Instant::now(),
+        }
+    }
 }
 
 async fn handle(state: Arc<ProxyState>, request: Request<Incoming>) -> Response<ProxyBody> {
@@ -449,12 +502,10 @@ async fn handle(state: Arc<ProxyState>, request: Request<Incoming>) -> Response<
         .ok()
         .filter(Value::is_object)
         .map(|request_json| CallRecord {
-            name: format!("{} {rest}", parts.method),
-            kind: kind_of(rest),
-            model: model_of(&request_json, rest).unwrap_or_else(|| resolved.route.name.clone()),
-            request: request_json,
+            // The call began when its head arrived, before its body was read.
             started_at_ms,
             clock,
+            ..CallRecord::start(&parts.method, &resolved.route.name, rest, request_json)
         });
 
     let upstream = match send_upstream(resolved, &parts, url, body).await {
@@ -479,18 +530,7 @@ async fn handle(state: Arc<ProxyState>, request: Request<Incoming>) -> Response<
     let is_sse = is_event_stream(upstream.headers());
     let observer = call.map(|call| {
         Box::new(LlmObserver {
-            capture: Capture {
-                body: if is_sse {
-                    CapturedBody::Stream(Box::new(SseStreamTap::new(call.started_at_ms)))
-                } else {
-                    CapturedBody::Buffered {
-                        bytes: Vec::new(),
-                        limit: state.max_recorded_response_bytes,
-                        truncated: false,
-                    }
-                },
-                call,
-            },
+            capture: Capture::new(call, is_sse, state.max_recorded_response_bytes),
             status,
             recorder: state.recorder.clone(),
             prices: Arc::clone(&state.prices),
@@ -542,7 +582,7 @@ fn relayed_response(
     response
 }
 
-fn is_event_stream(headers: &HeaderMap) -> bool {
+pub(crate) fn is_event_stream(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -893,7 +933,7 @@ impl FrameObserver for McpObserver {
     }
 }
 
-struct Capture {
+pub(crate) struct Capture {
     call: CallRecord,
     body: CapturedBody,
 }
@@ -908,7 +948,21 @@ enum CapturedBody {
 }
 
 impl Capture {
-    fn push(&mut self, bytes: &[u8], now_ms: i64) {
+    /// Captures the response to `call`: an event stream, or a body of which up to `limit` bytes are kept.
+    pub(crate) fn new(call: CallRecord, is_event_stream: bool, limit: usize) -> Self {
+        let body = if is_event_stream {
+            CapturedBody::Stream(Box::new(SseStreamTap::new(call.started_at_ms)))
+        } else {
+            CapturedBody::Buffered {
+                bytes: Vec::new(),
+                limit,
+                truncated: false,
+            }
+        };
+        Self { call, body }
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8], now_ms: i64) {
         match &mut self.body {
             // Invalid UTF-8 is decoded with replacements and still recorded.
             CapturedBody::Stream(tap) => {
@@ -928,7 +982,7 @@ impl Capture {
         }
     }
 
-    fn finish(
+    pub(crate) fn finish(
         self,
         status: StatusCode,
         client_disconnected: bool,
@@ -995,11 +1049,12 @@ impl Capture {
 impl CallRecord {
     fn into_step(
         self,
-        response: Map<String, Value>,
+        mut response: Map<String, Value>,
         ttft_ms: Option<u32>,
         usage: TokenUsage,
         prices: &PriceTable,
     ) -> StepInput {
+        response.insert("route".to_owned(), Value::from(self.route));
         let tokens = |count: Option<u64>| u32::try_from(count.unwrap_or(0)).unwrap_or(u32::MAX);
         // Priced at list price when the table knows the model, unless the provider reported the cost.
         let cost_microdollars = prices
@@ -1098,7 +1153,7 @@ fn forwarded_headers(headers: &HeaderMap, dropped: &[&str]) -> HeaderMap {
     forwarded
 }
 
-fn json_response(status: StatusCode, body: &Value) -> Response<ProxyBody> {
+pub(crate) fn json_response(status: StatusCode, body: &Value) -> Response<ProxyBody> {
     bytes_response(status, "application/json", Bytes::from(body.to_string()))
 }
 
@@ -1125,7 +1180,7 @@ fn error_response(status: StatusCode, message: &str) -> Response<ProxyBody> {
 }
 
 /// `err` and its sources, since reqwest's top-level messages ("error sending request") omit the cause.
-fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     let mut message = err.to_string();
     let mut source = err.source();
     while let Some(cause) = source {

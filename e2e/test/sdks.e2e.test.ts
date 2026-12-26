@@ -7,18 +7,13 @@
  * Needs `target/debug/lumen-trace` (`cargo build -p lumen-trace`) and a built `@lumen-trace/core`;
  * `mise run check:e2e` does both.
  */
-import { type ChildProcess, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { inflateSync } from 'node:zlib';
 import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenAI } from '@google/genai';
-import { readTraceArchive, type TraceBundle, type TraceStep } from '@lumen-trace/core';
+import type { TraceBundle, TraceStep } from '@lumen-trace/core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -36,67 +31,45 @@ import { resourceFromAttributes } from '@opentelemetry/resources';
 import { SimpleSpanProcessor, type SpanExporter, TracerProvider } from '@opentelemetry/sdk-trace';
 import OpenAI from 'openai';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  BINARY,
+  type LumenTraceProcess,
+  readArchive,
+  startLumenTrace,
+} from '../fixtures/lumen-trace.ts';
 import { startHttpMcpServer, type HttpMcpServer } from '../fixtures/mcp-http-server.ts';
 import { startFakeProvider, type FakeProvider } from '../fixtures/provider.ts';
 
 const RUN_ID = 'run-sdk-e2e';
 const API_KEY = 'sk-e2e-never-recorded-58c1';
-const BINARY =
-  process.env['LUMEN_TRACE_BIN'] ??
-  fileURLToPath(new URL('../../target/debug/lumen-trace', import.meta.url));
 const STDIO_SERVER = fileURLToPath(new URL('../fixtures/stdio-server.ts', import.meta.url));
 
-interface Proxy {
-  readonly child: ChildProcess;
-  readonly base: string;
-  readonly log: string[];
-  readonly exited: Promise<number | null>;
-}
-
-async function startProxy(
+function startProxy(
   archive: string,
   provider: FakeProvider,
   mcp: HttpMcpServer,
-): Promise<Proxy> {
-  const child = spawn(
-    BINARY,
-    [
-      'proxy',
-      '--archive',
-      archive,
-      '--run-id',
-      RUN_ID,
-      '--agent',
-      'sdk-e2e-agent',
-      '--listen',
-      '127.0.0.1:0',
-      '--route',
-      `openai=${provider.url}`,
-      '--route',
-      `anthropic=${provider.url}`,
-      '--route',
-      `gemini=${provider.url}`,
-      '--route',
-      `openrouter=${provider.url}/api`,
-      '--mcp-route',
-      `weather=${mcp.url}`,
-    ],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
-  );
-  const exited = new Promise<number | null>((resolve) =>
-    child.once('exit', (code) => resolve(code)),
-  );
-  const log: string[] = [];
-  const lines = createInterface({ input: child.stderr ?? process.stdin });
-  const base = await new Promise<string>((resolve, reject) => {
-    lines.on('line', (line) => {
-      log.push(line);
-      const at = line.indexOf('listening on ');
-      if (at >= 0) resolve(line.slice(at + 'listening on '.length).trim());
-    });
-    void exited.then((code) => reject(new Error(`proxy exited (${code}): ${log.join('\n')}`)));
-  });
-  return { child, base, log, exited };
+): Promise<LumenTraceProcess> {
+  return startLumenTrace([
+    'proxy',
+    '--archive',
+    archive,
+    '--run-id',
+    RUN_ID,
+    '--agent',
+    'sdk-e2e-agent',
+    '--listen',
+    '127.0.0.1:0',
+    '--route',
+    `openai=${provider.url}`,
+    '--route',
+    `anthropic=${provider.url}`,
+    '--route',
+    `gemini=${provider.url}`,
+    '--route',
+    `openrouter=${provider.url}/api`,
+    '--mcp-route',
+    `weather=${mcp.url}`,
+  ]);
 }
 
 function tracerExporting(exporter: SpanExporter): { tracer: Tracer; provider: TracerProvider } {
@@ -125,34 +98,11 @@ async function inSpan<T>(
   }
 }
 
-function readArchive(path: string): Promise<TraceBundle> {
-  const db = new DatabaseSync(path, { readOnly: true });
-  const source = {
-    rows(sql: string, params: readonly (string | number | bigint | Uint8Array | null)[] = []) {
-      const statement = db.prepare(sql);
-      statement.setReturnArrays(true);
-      return statement.all(...(params as SQLInputValue[])) as unknown as readonly (readonly (
-        | string
-        | number
-        | bigint
-        | Uint8Array
-        | null
-      )[])[];
-    },
-  };
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  return readTraceArchive(source, {
-    inflate: async (bytes) => new Uint8Array(inflateSync(bytes, { finishFlush: 0 })),
-    sha256: async (bytes) => new Uint8Array(createHash('sha256').update(bytes).digest()),
-    decodeUtf8: (bytes) => decoder.decode(bytes),
-  }).finally(() => db.close());
-}
-
 describe('an agent built on the real SDKs', () => {
   let dir: string;
   let provider: FakeProvider;
   let mcpServer: HttpMcpServer;
-  let proxy: Proxy;
+  let proxy: LumenTraceProcess;
   let bundle: TraceBundle;
   let steps: readonly TraceStep[];
   /** What each client got back, asserted below: the proxy and the relay must pass every answer through. */

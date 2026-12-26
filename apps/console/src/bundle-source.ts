@@ -4,12 +4,24 @@ import {
   type TraceBundle,
   TraceBundleError,
 } from '@lumen-trace/core';
+import type { DaemonClient, DaemonStatus } from './daemon.js';
 import demoBundleJson from '../../../fixtures/demo-bundle.json';
 import { readTraceFile } from './trace-file.js';
 
 export interface LoadedBundle {
   readonly label: string;
   readonly bundle: TraceBundle;
+  /** The daemon the runs came from, which can fork them live. */
+  readonly daemon?: { readonly client: DaemonClient; readonly status: DaemonStatus };
+}
+
+/** Reads the archive a `lumen-trace serve` daemon has open. */
+export async function loadFromDaemon(
+  client: DaemonClient,
+  signal?: AbortSignal,
+): Promise<LoadedBundle> {
+  const [status, bundle] = await Promise.all([client.status(signal), client.bundle(signal)]);
+  return { label: `${status.archive} at ${client.link.url}`, bundle, daemon: { client, status } };
 }
 
 /** The bundle `lumen-trace demo` + `lumen-trace export` produce, committed at `fixtures/demo-bundle.json`. */

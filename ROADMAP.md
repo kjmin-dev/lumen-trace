@@ -49,6 +49,19 @@ The `lumen_trace` Python package ([`python/`](python)) reads `.trace` archives w
 
 Known limits: GenAI content that instrumentation emits as OTLP log events rather than span attributes or span events is not recorded (`/v1/logs` is accepted and ignored); deduplicating a span against the proxy's record of the same call matches on kind, target, timing within 1 s and token counts, so two identical calls to one model that start and end within the same second may be recorded once; prices are list prices and leave out batch discounts and provider-specific surcharges beyond those in the table.
 
+## Milestone 4 status
+
+Exit criteria met. [`e2e/test/fork.e2e.test.ts`](e2e/test/fork.e2e.test.ts) runs in CI (`mise run check:e2e`) with the built `lumen-trace` binary, the real console rendered in happy-dom, and a local fake provider:
+
+- `lumen-trace proxy` records a two-step session; `lumen-trace serve` opens it, and the console connects through the link the daemon prints.
+- Step 1's system prompt is edited in the console and the fork run: the provider receives exactly one more request, with the edit and the daemon's own API key, while step 0 replays from the cassette.
+- The console shows the recorded and the forked step side by side: cost at list price, tokens, latency, the edit itself, and the tool call whose arguments changed.
+- The archive holds the fork with its lineage, and none of the agent's key, the daemon's key or the access token.
+
+The editor covers system prompts wherever each API puts them, tool definitions, and the whole request as JSON. [docs/design.md](docs/design.md#56-live-forks-lumen-trace-serve) describes the daemon and its security model.
+
+Known limits: a fork runs one step live and stops, since the steps after it depend on the agent's code (continue with `ForkSession`); only model calls recorded by `lumen-trace proxy` can be run, not MCP or tool steps or calls known only from spans; the console shows the answer once it is complete rather than token by token; request headers are not recorded, so beta headers must be passed to `serve` again; forking a run that is still being recorded keeps its steps in completion order, because forks refer to them by index. The console itself is still served by `pnpm dev:console`.
+
 ## Engine acceptance targets
 
 | Area                          | Fixture                                                                                                                 | Target                                                                                                          | Current status                                                                                                                                                                         |
@@ -60,4 +73,5 @@ Known limits: GenAI content that instrumentation emits as OTLP log events rather
 | Archive reading in TypeScript | `fixtures/sample.trace` (every codec, chunked payload, Unicode) and tampered copies of it                               | `readTraceArchive` equals `lumen-trace export` byte for byte; every tamper rejected                             | Met in CI (`packages/core/test/archive.test.ts`, `cli.rs` fixture test)                                                                                                                |
 | Cassette determinism          | Reordered JSON object keys in pre-fork requests                                                                         | Zero false divergences on key permutation; immediate `ReplayDivergenceError` on value mutation                  | Met in CI (`packages/core/test/cassette.test.ts`, `bundle.test.ts`), including runs exported from `.trace` archives                                                                    |
 | Cross-runtime canonical       | Shared golden file of numbers, key orders and escapes (`fixtures/canonical-json.json`)                                  | Rust, TypeScript and Python produce identical canonical JSON and archive SHA-256 keys from the same wire bytes  | Met in CI (all three test suites assert the same file)                                                                                                                                 |
+| Live forks                    | Edited, failing, cut-off, cancelled and stale forks; requests without the token; hostile API paths in an archive        | One provider call per fork; whole fork or nothing written; keys only to their route's upstream, never stored    | Met in CI (`lumen-trace-recorder` daemon tests, `e2e/test/fork.e2e.test.ts`)                                                                                                           |
 | Span and proxy deduplication  | One agent session seen by the proxy, the MCP relay and OTLP exporters (JSON and protobuf) at once                       | Every call recorded once in one run; retried exports and client/server span pairs add nothing                   | Met in CI (`lumen-trace-recorder` proxy tests, `e2e/test/sdks.e2e.test.ts`)                                                                                                            |
