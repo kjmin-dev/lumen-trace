@@ -303,3 +303,59 @@ fn committed_sample_archive_exports_to_the_committed_bundle() {
         "WAL mode in the file header"
     );
 }
+
+#[test]
+fn a_fork_is_dated_when_it_is_made() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = demo_archive(dir.path());
+    let before = lumen_trace_recorder::now_ms();
+    let out = lumen_trace(&[
+        "fork",
+        &path,
+        "--parent-run",
+        "run_01jdx9root",
+        "--new-run",
+        "again",
+        "--from-step",
+        "1",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = lumen_trace(&["inspect", &path, "--json"]);
+    let runs: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    let fork = runs
+        .as_array()
+        .expect("runs")
+        .iter()
+        .find(|run| run["metadata"]["run_id"] == "again")
+        .expect("fork");
+    let created = fork["metadata"]["created_at_ms"].as_i64().expect("time");
+    assert!(
+        (before..=lumen_trace_recorder::now_ms()).contains(&created),
+        "{created}"
+    );
+}
+
+#[test]
+fn serve_refuses_a_missing_archive_and_unknown_routes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("missing.trace");
+    let out = lumen_trace(&["serve", &missing.display().to_string()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!missing.exists(), "serve must not create an archive");
+
+    let path = demo_archive(dir.path());
+    for (args, expected) in [
+        (["--api-key-env", "nowhere=X"], "no route named `nowhere`"),
+        (["--header", "nowhere=a:b"], "no route named `nowhere`"),
+        (["--header", "anthropic=beta"], "NAME:VALUE"),
+    ] {
+        let out = lumen_trace(&["serve", &path, args[0], args[1]]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}

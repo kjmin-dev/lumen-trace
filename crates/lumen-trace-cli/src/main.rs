@@ -2,7 +2,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use clap::{Args, Parser, Subcommand};
 use lumen_trace_format::{
     ExportedRun, RunMetadata, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
 };
+use lumen_trace_recorder::daemon::{self, BUNDLE_FORMAT, BUNDLE_VERSION, DaemonConfig, LiveRoute};
 use lumen_trace_recorder::pricing::PriceTable;
 use lumen_trace_recorder::proxy::{self, ProxyConfig, Route, RouteKind};
 use lumen_trace_recorder::{RecordObserver, RecordOutcome, Recorder, mcp, now_ms};
@@ -18,10 +19,6 @@ use serde_json::json;
 
 /// How long a recorder waits on exit for steps still being written.
 const WRITER_DRAIN: Duration = Duration::from_secs(10);
-
-/// Identifies a console bundle; `parseTraceBundle` in `@lumen-trace/core` checks both fields.
-const BUNDLE_FORMAT: &str = "lumen-trace.bundle";
-const BUNDLE_VERSION: u32 = 1;
 
 #[derive(Serialize)]
 struct TraceBundle {
@@ -114,6 +111,37 @@ enum Command {
         #[arg(last = true, required = true, value_name = "COMMAND")]
         command: Vec<OsString>,
     },
+    /// Serve an archive to the Flight Deck console and run live forks from it: edit a step's prompt, tools or
+    /// request in the browser, replay the steps before it from the cassette and run it live.
+    ///
+    /// Prints a link that opens the console connected to this daemon. API keys are read from the
+    /// environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY` or
+    /// `GOOGLE_API_KEY`); they are sent only to their route's upstream and never recorded.
+    Serve {
+        /// Path to the `.trace` archive; forks are written into it.
+        archive: PathBuf,
+        /// Address to listen on. Port 0 picks a free port; the address is printed on start.
+        #[arg(long, default_value = "127.0.0.1:8788")]
+        listen: SocketAddr,
+        /// Add or replace an upstream route forks can call, as NAME=URL.
+        /// Built in: openai, anthropic, openrouter and gemini.
+        #[arg(long = "route", value_name = "NAME=URL", value_parser = Route::parse)]
+        routes: Vec<Route>,
+        /// Read a route's API key from an environment variable, as ROUTE=VARIABLE.
+        #[arg(long = "api-key-env", value_name = "ROUTE=VARIABLE", value_parser = parse_key_variable)]
+        key_variables: Vec<(String, String)>,
+        /// Send a header with every call on a route, as ROUTE=NAME:VALUE, since recordings leave headers out
+        /// (`anthropic=anthropic-beta:...`). Other users can read command lines: give keys through
+        /// `--api-key-env`.
+        #[arg(long = "header", value_name = "ROUTE=NAME:VALUE", value_parser = parse_route_header)]
+        headers: Vec<RouteHeader>,
+        /// A JSON price table, as for `proxy`.
+        #[arg(long, env = "LUMEN_TRACE_PRICES", value_name = "FILE")]
+        prices: Option<PathBuf>,
+        /// Where the console is served, for the printed link. Defaults to `pnpm dev:console`'s address.
+        #[arg(long, default_value = "http://localhost:5173/", value_name = "URL")]
+        console_url: String,
+    },
     /// Create a cassette-replayed fork branch inside an archive starting at `from_step`.
     Fork {
         /// Path to the `.trace` archive.
@@ -128,6 +156,37 @@ enum Command {
         #[arg(long)]
         from_step: u32,
     },
+}
+
+/// A header `serve --header` adds to a route's calls.
+#[derive(Debug, Clone)]
+struct RouteHeader {
+    route: String,
+    name: http::HeaderName,
+    value: http::HeaderValue,
+}
+
+fn parse_route_header(spec: &str) -> Result<RouteHeader, String> {
+    let (route, header) = spec
+        .split_once('=')
+        .ok_or("expected ROUTE=NAME:VALUE, such as anthropic=anthropic-beta:some-feature")?;
+    let (name, value) = header
+        .split_once(':')
+        .ok_or("expected a header as NAME:VALUE after the route")?;
+    Ok(RouteHeader {
+        route: route.to_owned(),
+        name: name.trim().parse().map_err(|err| format!("{err}"))?,
+        value: value.trim().parse().map_err(|err| format!("{err}"))?,
+    })
+}
+
+fn parse_key_variable(spec: &str) -> Result<(String, String), String> {
+    match spec.split_once('=') {
+        Some((route, variable)) if !route.is_empty() && !variable.is_empty() => {
+            Ok((route.to_owned(), variable.to_owned()))
+        }
+        _ => Err("expected ROUTE=VARIABLE, such as local=LOCAL_API_KEY".to_owned()),
+    }
 }
 
 /// Where a live recorder writes: an archive and the run it appends to.
@@ -192,6 +251,18 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             verbose,
             command,
         } => run_mcp(&target, name, verbose, &command),
+        Command::Serve {
+            archive,
+            listen,
+            routes,
+            key_variables,
+            headers,
+            prices,
+            console_url,
+        } => {
+            let routes = live_routes(routes, &key_variables, headers)?;
+            run_serve(&archive, listen, routes, prices.as_deref(), &console_url)
+        }
         command => {
             run_archive_command(command)?;
             Ok(ExitCode::SUCCESS)
@@ -201,7 +272,9 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
 
 fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
     match command {
-        Command::Proxy { .. } | Command::Mcp { .. } => unreachable!("handled by run"),
+        Command::Proxy { .. } | Command::Mcp { .. } | Command::Serve { .. } => {
+            unreachable!("handled by run")
+        }
         Command::Demo { output } => {
             write_demo_archive(&output)?;
             println!("Wrote demo flight recording to {}", output.display());
@@ -280,7 +353,7 @@ fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
             from_step,
         } => {
             let mut store = TraceArchive::open(&archive)?;
-            let copied = store.fork_run(&parent_run, &new_run, from_step, 1_764_590_100_000)?;
+            let copied = store.fork_run(&parent_run, &new_run, from_step, now_ms())?;
             println!(
                 "Forked `{parent_run}` -> `{new_run}` ({copied} steps replayed from cassette)"
             );
@@ -322,16 +395,108 @@ fn describe(step: &StoredStep) -> String {
     line
 }
 
+/// The built-in list prices with `file`'s entries added.
+fn price_table(file: Option<&Path>) -> Result<PriceTable, String> {
+    let mut prices = PriceTable::builtin();
+    if let Some(path) = file {
+        prices.extend(PriceTable::from_file(path)?);
+    }
+    Ok(prices)
+}
+
+/// The routes `serve` can call: the built-in ones and `extra`, with their keys and headers.
+fn live_routes(
+    extra: Vec<Route>,
+    key_variables: &[(String, String)],
+    headers: Vec<RouteHeader>,
+) -> Result<Vec<LiveRoute>, String> {
+    let mut routes = proxy::default_routes();
+    for route in extra {
+        proxy::upsert_route(&mut routes, route);
+    }
+    if let Some((name, _)) = key_variables
+        .iter()
+        .find(|(name, _)| !routes.iter().any(|route| route.name == *name))
+    {
+        return Err(format!("--api-key-env: no route named `{name}`"));
+    }
+    let mut live = routes
+        .into_iter()
+        .map(|route| {
+            let variable = key_variables
+                .iter()
+                .rfind(|(name, _)| *name == route.name)
+                .map(|(_, variable)| variable.as_str());
+            LiveRoute::new(route, variable, |name| std::env::var(name).ok())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for RouteHeader { route, name, value } in headers {
+        live.iter_mut()
+            .find(|live| live.route().name == route)
+            .ok_or_else(|| format!("--header: no route named `{route}`"))?
+            .insert_header(name, value);
+    }
+    Ok(live)
+}
+
+fn run_serve(
+    archive: &Path,
+    listen: SocketAddr,
+    routes: Vec<LiveRoute>,
+    price_file: Option<&Path>,
+    console_url: &str,
+) -> Result<ExitCode, Box<dyn Error>> {
+    // Opening would create it, and an empty archive has nothing to fork.
+    if !archive.is_file() {
+        return Err(format!("no archive at {}", archive.display()).into());
+    }
+    let store = TraceArchive::open(archive)?;
+    let token = daemon::new_token()?;
+    let name = archive.file_name().unwrap_or(archive.as_os_str());
+    let config = DaemonConfig {
+        prices: std::sync::Arc::new(price_table(price_file)?),
+        ..DaemonConfig::new(name.to_string_lossy().into_owned(), routes, token)
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind(listen).await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        eprintln!("lumen-trace serve listening on {base}");
+        if !listen.ip().is_loopback() {
+            eprintln!(
+                "warning: {listen} is reachable from other machines, and the token crosses the network unencrypted"
+            );
+        }
+        eprintln!("live forks of {} can call:", archive.display());
+        for live in &config.routes {
+            let key = match live.key_variable() {
+                Some((variable, true)) => format!(" (key from {variable})"),
+                Some((variable, false)) => format!(" (no key: {variable} is not set)"),
+                None => String::new(),
+            };
+            let route = live.route();
+            eprintln!("  {:<12} -> {}{key}", route.name, route.upstream);
+        }
+        eprintln!(
+            "open the console with this link; it carries the daemon's access token:\n  {}#daemon={base}&token={}",
+            console_url.split('#').next().unwrap_or_default(),
+            config.token
+        );
+        daemon::serve(listener, store, config, shutdown_signal()).await
+    })?;
+    eprintln!("lumen-trace serve stopped");
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_proxy(
     target: &RecordTarget,
     listen: SocketAddr,
     extra_routes: Vec<Route>,
-    price_file: Option<&std::path::Path>,
+    price_file: Option<&Path>,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    let mut prices = PriceTable::builtin();
-    if let Some(path) = price_file {
-        prices.extend(PriceTable::from_file(path)?);
-    }
+    let prices = price_table(price_file)?;
     let run = target.run();
     let recorder = Recorder::open(&target.archive, &run, Some(step_logger("proxy", true)))?;
     let mut routes = proxy::default_routes();

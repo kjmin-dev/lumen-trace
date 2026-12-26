@@ -31,6 +31,7 @@ required-features = ["test-fixtures"]
 
 [dependencies]
 clap.workspace = true
+http.workspace = true
 lumen-trace-format.workspace = true
 lumen-trace-recorder.workspace = true
 serde.workspace = true
