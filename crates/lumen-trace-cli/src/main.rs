@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -8,24 +9,16 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use lumen_trace_format::{
-    ExportedRun, RunMetadata, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
+    RunMetadata, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
 };
-use lumen_trace_recorder::daemon::{self, BUNDLE_FORMAT, BUNDLE_VERSION, DaemonConfig, LiveRoute};
+use lumen_trace_recorder::daemon::{self, DaemonConfig, LiveRoute};
 use lumen_trace_recorder::pricing::PriceTable;
 use lumen_trace_recorder::proxy::{self, ProxyConfig, Route, RouteKind};
 use lumen_trace_recorder::{RecordObserver, RecordOutcome, Recorder, mcp, now_ms};
-use serde::Serialize;
 use serde_json::json;
 
 /// How long a recorder waits on exit for steps still being written.
 const WRITER_DRAIN: Duration = Duration::from_secs(10);
-
-#[derive(Serialize)]
-struct TraceBundle {
-    format: &'static str,
-    version: u32,
-    runs: Vec<ExportedRun>,
-}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -326,23 +319,18 @@ fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
         }
         Command::Export { archive, output } => {
             let store = TraceArchive::open_read_only(&archive)?;
-            let bundle = TraceBundle {
-                format: BUNDLE_FORMAT,
-                version: BUNDLE_VERSION,
-                runs: store.export_runs()?,
-            };
-            let json = serde_json::to_string_pretty(&bundle)?;
+            let bundle = store.export_bundle()?;
             match output {
                 Some(path) => {
-                    std::fs::write(&path, json + "\n")?;
+                    std::fs::write(&path, &bundle)?;
                     eprintln!(
                         "Exported {} runs from {} to {}",
-                        bundle.runs.len(),
+                        store.summarize_runs()?.len(),
                         archive.display(),
                         path.display()
                     );
                 }
-                None => println!("{json}"),
+                None => std::io::stdout().write_all(&bundle)?,
             }
             Ok(())
         }

@@ -1,6 +1,6 @@
 import { canonicallyEqual } from './cassette.js';
 import { type JsonPath, type ModelAnswer, readModelAnswer, type ToolCall } from './llm.js';
-import type { JsonValue, TraceRun, TraceStep } from './types.js';
+import type { JsonValue, RunSummary, StepSummary, TraceRun, TraceStep } from './types.js';
 
 export type DiffKind = 'same' | 'removed' | 'added';
 
@@ -216,15 +216,18 @@ export function compareSteps(before: TraceStep, after: TraceStep): StepCompariso
 }
 
 /**
- * Compares the step a fork ran live with the one it replaced, or returns `null` when `run` is not a fork,
- * has not run its fork step, or its parent is not among `runs`. A parent that is itself a fork may hold
- * only a cassette copy of the step, with no time or cost; the live recording it was copied from is used.
+ * The step a fork ran live and the one it replaced, or `null` when `run` is not a fork, has not run its fork
+ * step, or its parent is not among `runs`. A parent that is itself a fork may hold only a cassette copy of
+ * the step, with no time or cost; the live recording it was copied from is returned.
  */
-export function compareFork(runs: readonly TraceRun[], run: TraceRun): StepComparison | null {
+export function forkedSteps<S extends StepSummary>(
+  runs: readonly RunSummary<S>[],
+  run: RunSummary<S>,
+): { readonly before: S; readonly after: S } | null {
   const index = run.forkStepIndex;
   if (index === null) return null;
   const after = run.steps[index];
-  const parentOf = (child: TraceRun) => runs.find((r) => r.runId === child.parentRunId);
+  const parentOf = (child: RunSummary<S>) => runs.find((r) => r.runId === child.parentRunId);
   let ancestor = parentOf(run);
   // An archive from elsewhere could claim a cycle of parents; no lineage is longer than the run list.
   for (
@@ -235,5 +238,11 @@ export function compareFork(runs: readonly TraceRun[], run: TraceRun): StepCompa
     ancestor = parentOf(ancestor) ?? ancestor;
   }
   const before = ancestor?.steps[index];
-  return before && after && !after.replayedFromCassette ? compareSteps(before, after) : null;
+  return before && after && !after.replayedFromCassette ? { before, after } : null;
+}
+
+/** Compares the steps `forkedSteps` finds, or returns `null` when it finds none. */
+export function compareFork(runs: readonly TraceRun[], run: TraceRun): StepComparison | null {
+  const steps = forkedSteps(runs, run);
+  return steps && compareSteps(steps.before, steps.after);
 }

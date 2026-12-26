@@ -1,6 +1,6 @@
 {
   "format": "lumen-trace.bundle",
-  "version": 1,
+  "version": 2,
   "runs": [
     {
       "runId": "run_01jdx9root",
@@ -22,17 +22,8 @@
           "outputTokens": 210,
           "costMicrodollars": 7500,
           "replayedFromCassette": false,
-          "request": {
-            "messages": [
-              {
-                "content": "Investigate checkout p99 spike",
-                "role": "user"
-              }
-            ]
-          },
-          "response": {
-            "tool_call": "query_recent_deploys"
-          }
+          "requestHash": "9030a58b77f00dac996c40dc073c1c0dd20266513e1dac933f7c2ca7af6e830d",
+          "responseHash": "789d3d6e46bbfac8f2262bc4b6b08f98f2249eacc2cd36e73f5872c247b4f034"
         },
         {
           "stepIndex": 1,
@@ -47,22 +38,8 @@
           "outputTokens": 0,
           "costMicrodollars": 0,
           "replayedFromCassette": false,
-          "request": {
-            "id": 1,
-            "jsonrpc": "2.0",
-            "method": "tools/call",
-            "params": {
-              "service": "checkout"
-            }
-          },
-          "response": {
-            "id": 1,
-            "jsonrpc": "2.0",
-            "result": {
-              "changed": ["retry_policy.rs"],
-              "sha": "8f29c1a"
-            }
-          }
+          "requestHash": "cc050598e51abaac433d1c1e078dd25de3806ddf2bf2e005234a2d00c4376251",
+          "responseHash": "c3e83e2f62e67baf4574cd8b5e91ca0b0192ae1bd023fceb3a19a89ab8a62272"
         },
         {
           "stepIndex": 2,
@@ -77,18 +54,8 @@
           "outputTokens": 340,
           "costMicrodollars": 11640,
           "replayedFromCassette": false,
-          "request": {
-            "messages": [
-              {
-                "content": "sha 8f29c1a",
-                "role": "tool"
-              }
-            ]
-          },
-          "response": {
-            "confidence": 0.94,
-            "decision": "propose_rollback"
-          }
+          "requestHash": "407d4cda7da229c3f0a005147f25b0d3114fcc7ad3ef4a78f9f85767486e0a46",
+          "responseHash": "9c6a7c565ce182173595abbbe2a2bf5d2f132d80f0fd807b38243ce6e02e4635"
         }
       ]
     },
@@ -112,17 +79,8 @@
           "outputTokens": 210,
           "costMicrodollars": 0,
           "replayedFromCassette": true,
-          "request": {
-            "messages": [
-              {
-                "content": "Investigate checkout p99 spike",
-                "role": "user"
-              }
-            ]
-          },
-          "response": {
-            "tool_call": "query_recent_deploys"
-          }
+          "requestHash": "9030a58b77f00dac996c40dc073c1c0dd20266513e1dac933f7c2ca7af6e830d",
+          "responseHash": "789d3d6e46bbfac8f2262bc4b6b08f98f2249eacc2cd36e73f5872c247b4f034"
         },
         {
           "stepIndex": 1,
@@ -137,24 +95,36 @@
           "outputTokens": 0,
           "costMicrodollars": 0,
           "replayedFromCassette": true,
-          "request": {
-            "id": 1,
-            "jsonrpc": "2.0",
-            "method": "tools/call",
-            "params": {
-              "service": "checkout"
-            }
-          },
-          "response": {
-            "id": 1,
-            "jsonrpc": "2.0",
-            "result": {
-              "changed": ["retry_policy.rs"],
-              "sha": "8f29c1a"
-            }
-          }
+          "requestHash": "cc050598e51abaac433d1c1e078dd25de3806ddf2bf2e005234a2d00c4376251",
+          "responseHash": "c3e83e2f62e67baf4574cd8b5e91ca0b0192ae1bd023fceb3a19a89ab8a62272"
         }
       ]
     }
-  ]
+  ],
+  "payloads": {
+    "9030a58b77f00dac996c40dc073c1c0dd20266513e1dac933f7c2ca7af6e830d": {
+      "messages": [{ "role": "user", "content": "Investigate checkout p99 spike" }]
+    },
+    "789d3d6e46bbfac8f2262bc4b6b08f98f2249eacc2cd36e73f5872c247b4f034": {
+      "tool_call": "query_recent_deploys"
+    },
+    "cc050598e51abaac433d1c1e078dd25de3806ddf2bf2e005234a2d00c4376251": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tools/call",
+      "params": { "service": "checkout" }
+    },
+    "c3e83e2f62e67baf4574cd8b5e91ca0b0192ae1bd023fceb3a19a89ab8a62272": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": { "sha": "8f29c1a", "changed": ["retry_policy.rs"] }
+    },
+    "407d4cda7da229c3f0a005147f25b0d3114fcc7ad3ef4a78f9f85767486e0a46": {
+      "messages": [{ "role": "tool", "content": "sha 8f29c1a" }]
+    },
+    "9c6a7c565ce182173595abbbe2a2bf5d2f132d80f0fd807b38243ce6e02e4635": {
+      "decision": "propose_rollback",
+      "confidence": 0.94
+    }
+  }
 }

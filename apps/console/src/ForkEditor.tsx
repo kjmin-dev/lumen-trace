@@ -5,7 +5,7 @@ import {
   liveCallPath,
   replaceAt,
   systemPromptSlots,
-  type TraceRun,
+  type RunSummary,
   type TraceStep,
 } from '@lumen-trace/core';
 import { useEffect, useId, useRef, useState } from 'react';
@@ -84,9 +84,9 @@ const objectProblem = (value: JsonValue) =>
 export interface ForkEditorProps {
   readonly client: DaemonClient;
   readonly routes: readonly DaemonRoute[];
-  readonly run: TraceRun;
+  readonly run: RunSummary;
   readonly step: TraceStep;
-  readonly onForked: (fork: TraceRun) => void;
+  readonly onForked: (fork: RunSummary) => void;
   readonly onClose: () => void;
 }
 

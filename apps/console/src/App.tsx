@@ -1,23 +1,47 @@
 import {
-  compareFork,
+  compareSteps,
+  forkedSteps,
   liveCallPath,
+  type RunSummary,
   toLumenTicksSeries,
-  type TraceRun,
-  type TraceStep,
 } from '@lumen-trace/core';
-import { type DragEvent, lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { type DragEvent, lazy, memo, Suspense, useEffect, useMemo, useState } from 'react';
 import { DEMO_BUNDLE, type LoadedBundle, loadBundleFile, loadFromDaemon } from './bundle-source.js';
 import { DaemonClient, forgetDaemonLink, takeDaemonLink } from './daemon.js';
 import { ForkDiff } from './ForkDiff.js';
 import { ForkEditor } from './ForkEditor.js';
+import { type LoadingStep, useStep } from './use-step.js';
 
 const LatencyChart = lazy(() => import('./LatencyChart.js'));
 
-function lineage(run: TraceRun): string {
+function lineage(run: RunSummary): string {
   return run.parentRunId === null
     ? 'root'
     : `fork of ${run.parentRunId} @ step ${run.forkStepIndex ?? 0}`;
 }
+
+/** A step's payloads as JSON. Laying megabytes out is the costly part, so it is done once per step. */
+const Payload = memo(({ loading }: { readonly loading: LoadingStep }) => {
+  const { step, error } = loading;
+  if (error !== undefined) {
+    return (
+      <p role="alert" className="font-mono text-xs text-red-200">
+        {error}
+      </p>
+    );
+  }
+  return (
+    <pre className="max-h-80 overflow-auto rounded-lg bg-zinc-950 p-3 font-mono text-xs text-zinc-300">
+      {step
+        ? JSON.stringify(
+            { cassetteKey: step.cassetteKey, request: step.request, response: step.response },
+            null,
+            2,
+          )
+        : 'Loading…'}
+    </pre>
+  );
+});
 
 export function App() {
   const [source, setSource] = useState<LoadedBundle>(DEMO_BUNDLE);
@@ -59,8 +83,8 @@ export function App() {
     };
   }, []);
 
-  const runs = source.bundle.runs;
-  const run: TraceRun | undefined = runs.find((r) => r.runId === runId) ?? runs[0];
+  const { runs, loadStep } = source;
+  const run: RunSummary | undefined = runs.find((r) => r.runId === runId) ?? runs[0];
   const stepCount = run?.steps.length ?? 0;
 
   const projectedRun = useMemo(
@@ -83,7 +107,7 @@ export function App() {
     [projectedRun],
   );
 
-  function selectRun(next: TraceRun | undefined) {
+  function selectRun(next: RunSummary | undefined) {
     setRunId(next?.runId ?? null);
     setForkStep(0);
     setSelectedIndex(0);
@@ -102,11 +126,8 @@ export function App() {
     }
   }
 
-  function showFork(fork: TraceRun) {
-    setSource((current) => ({
-      ...current,
-      bundle: { ...current.bundle, runs: [...current.bundle.runs, fork] },
-    }));
+  function showFork(fork: RunSummary) {
+    setSource((current) => ({ ...current, runs: [...current.runs, fork] }));
     selectRun(fork);
     setSelectedIndex(fork.forkStepIndex ?? 0);
   }
@@ -117,7 +138,7 @@ export function App() {
       const loaded = await loadBundleFile(file);
       setSource(loaded);
       setLoadError(null);
-      selectRun(loaded.bundle.runs[0]);
+      selectRun(loaded.runs[0]);
     } catch (error) {
       setLoadError(error instanceof Error ? error.message : String(error));
     }
@@ -128,10 +149,18 @@ export function App() {
     void openFile(event.dataTransfer.files[0]);
   }
 
-  const activeStep: TraceStep | undefined = projectedRun?.steps[selectedIndex];
+  const activeStep = run?.steps[selectedIndex];
+  const active = useStep(loadStep, activeStep);
   const { daemon } = source;
-  const editedStep = editedIndex === null ? undefined : run?.steps[editedIndex];
-  const comparison = useMemo(() => (run ? compareFork(runs, run) : null), [runs, run]);
+  const edited = useStep(loadStep, editedIndex === null ? undefined : run?.steps[editedIndex]);
+  const forked = useMemo(() => (run ? forkedSteps(runs, run) : null), [runs, run]);
+  const before = useStep(loadStep, forked?.before);
+  const after = useStep(loadStep, forked?.after);
+  const comparison = useMemo(
+    () => (before.step && after.step ? compareSteps(before.step, after.step) : null),
+    [before.step, after.step],
+  );
+  const failure = loadError ?? edited.error ?? before.error ?? after.error;
   const savedMicros = (run?.steps ?? [])
     .filter((s) => s.stepIndex < forkStep)
     .reduce((acc, s) => acc + s.costMicrodollars, 0);
@@ -187,12 +216,12 @@ export function App() {
         </div>
       </header>
 
-      {loadError ? (
+      {failure ? (
         <p
           role="alert"
           className="rounded-lg border border-red-500/50 bg-red-950/40 px-4 py-2 font-mono text-xs text-red-200"
         >
-          {loadError}
+          {failure}
         </p>
       ) : null}
 
@@ -217,13 +246,13 @@ export function App() {
         </span>
       </div>
 
-      {daemon && run && editedStep ? (
+      {daemon && run && edited.step ? (
         <ForkEditor
-          key={`${run.runId}:${editedStep.stepIndex}`}
+          key={`${run.runId}:${edited.step.stepIndex}`}
           client={daemon.client}
           routes={daemon.status.routes}
           run={run}
-          step={editedStep}
+          step={edited.step}
           onForked={showFork}
           onClose={() => setEditedIndex(null)}
         />
@@ -301,19 +330,7 @@ export function App() {
               )
             ) : null}
           </div>
-          {activeStep ? (
-            <pre className="max-h-80 overflow-auto rounded-lg bg-zinc-950 p-3 font-mono text-xs text-zinc-300">
-              {JSON.stringify(
-                {
-                  cassetteKey: activeStep.cassetteKey,
-                  request: activeStep.request,
-                  response: activeStep.response,
-                },
-                null,
-                2,
-              )}
-            </pre>
-          ) : null}
+          {activeStep ? <Payload loading={active} /> : null}
         </section>
       </div>
     </div>

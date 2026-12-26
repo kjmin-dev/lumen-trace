@@ -236,15 +236,11 @@ pub fn write_prefix_replay_bundle(dir: &Path, out: &Path) -> Result<(), TraceFor
         SESSION_RUN,
         &workload::coding_agent_session(25),
     )?;
-    let bundle = serde_json::json!({
-        "format": "lumen-trace.bundle",
-        "version": 1,
-        "runs": archive.export_runs()?,
-    });
+    let bundle = archive.export_bundle()?;
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(out, serde_json::to_vec(&bundle)?)?;
+    std::fs::write(out, bundle)?;
     Ok(())
 }
 

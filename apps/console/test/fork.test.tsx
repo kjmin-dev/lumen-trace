@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 /** The fork editor and comparison in the rendered console, against a daemon played by `fetch`. */
-import type { JsonValue, TraceRun, TraceStep } from '@lumen-trace/core';
+import type { JsonValue, RunOutline, TraceRun, TraceStep } from '@lumen-trace/core';
 import { StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -96,6 +96,30 @@ function forkOf(request: ForkRequest): TraceRun {
   };
 }
 
+/** Payloads the daemon serves, by digest, and the digests asked for. */
+let payloads: Map<string, JsonValue>;
+let fetched: string[];
+
+/** Puts a payload where the console can fetch it and returns its digest. */
+function store(payload: JsonValue): string {
+  const known = [...payloads].find(([, value]) => value === payload)?.[0];
+  const digest = known ?? `digest-${payloads.size}`;
+  payloads.set(digest, payload);
+  return digest;
+}
+
+/** `run` as the daemon lists it. */
+function outline(run: TraceRun): RunOutline {
+  return {
+    ...run,
+    steps: run.steps.map(({ request, response, ...summary }) => ({
+      ...summary,
+      requestHash: store(request),
+      responseHash: store(response),
+    })),
+  };
+}
+
 let root: Root;
 let forks: ForkRequest[];
 /** How the daemon answers a fork; each test may replace it. */
@@ -114,8 +138,16 @@ function daemonFetch(openaiKey: boolean): typeof fetch {
         ],
       });
     }
-    if (path === '/api/bundle') {
-      return Response.json({ format: 'lumen-trace.bundle', version: 1, runs: [RUN] });
+    if (path === '/api/runs') {
+      return Response.json({ format: 'lumen-trace.runs', runs: [outline(RUN)] });
+    }
+    if (path.startsWith('/api/payloads/')) {
+      const digest = path.slice('/api/payloads/'.length);
+      fetched.push(digest);
+      const payload = payloads.get(digest);
+      return payload === undefined
+        ? Response.json({ error: { message: `no payload ${digest}` } }, { status: 404 })
+        : Response.json(payload);
     }
     const request = JSON.parse(String(init?.body)) as ForkRequest;
     forks.push(request);
@@ -158,7 +190,9 @@ async function selectStep(index: number): Promise<void> {
 
 beforeEach(() => {
   forks = [];
-  answerFork = async (request) => Response.json({ run: forkOf(request) }, { status: 201 });
+  payloads = new Map();
+  fetched = [];
+  answerFork = async (request) => Response.json({ run: outline(forkOf(request)) }, { status: 201 });
 });
 
 afterEach(() => {
@@ -295,6 +329,32 @@ describe('forking a step live', () => {
     open();
     await eventually(() => expect(text()).toContain('incident-triage-agent'));
     expect(text()).not.toContain('Edit and fork');
+  });
+
+  it('fetches only the payloads it shows, and keeps them', async () => {
+    vi.stubGlobal('fetch', daemonFetch(true));
+    window.location.hash = '#daemon=http://127.0.0.1:8788&token=t';
+    open();
+    await eventually(() => expect(text()).toContain('"content": "hi"'));
+    const [first] = outline(RUN).steps;
+    // StrictMode opens the archive twice, so each may be asked for twice.
+    expect(new Set(fetched)).toEqual(new Set([first?.requestHash, first?.responseHash]));
+    await selectStep(2);
+    await eventually(() => expect(text()).toContain('Why is checkout slow?'));
+    const before = fetched.length;
+    await selectStep(0);
+    await eventually(() => expect(text()).toContain('"content": "hi"'));
+    expect(fetched.length).toBe(before);
+  });
+
+  it('says why a payload cannot be shown', async () => {
+    vi.stubGlobal('fetch', daemonFetch(true));
+    window.location.hash = '#daemon=http://127.0.0.1:8788&token=t';
+    open();
+    await eventually(() => expect(text()).toContain('"content": "hi"'));
+    payloads.clear();
+    await selectStep(2);
+    await eventually(() => expect(alertText()).toContain('no payload'));
   });
 
   it('says so when the daemon has gone', async () => {

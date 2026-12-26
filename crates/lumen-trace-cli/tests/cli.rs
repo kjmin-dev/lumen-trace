@@ -107,12 +107,22 @@ fn export_writes_a_console_bundle_with_verified_payloads() {
     let bundle: Value =
         serde_json::from_str(&std::fs::read_to_string(&bundle_path).expect("read")).expect("json");
     assert_eq!(bundle["format"], "lumen-trace.bundle");
-    assert_eq!(bundle["version"], 1);
+    assert_eq!(bundle["version"], 2);
     let runs = bundle["runs"].as_array().expect("runs");
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0]["runId"], "run_01jdx9root");
     assert_eq!(runs[0]["steps"][1]["kind"], "mcp_tool_call");
-    assert_eq!(runs[0]["steps"][1]["response"]["result"]["sha"], "8f29c1a");
+    let payload = |step: &Value| {
+        let digest = step["responseHash"].as_str().expect("digest");
+        bundle["payloads"][digest].clone()
+    };
+    assert_eq!(payload(&runs[0]["steps"][1])["result"]["sha"], "8f29c1a");
+    assert_eq!(payload(&runs[1]["steps"][1]), payload(&runs[0]["steps"][1]));
+    assert_eq!(
+        bundle["payloads"].as_object().expect("payloads").len(),
+        6,
+        "the fork's copies are not written again"
+    );
     assert_eq!(runs[1]["parentRunId"], "run_01jdx9root");
     assert_eq!(runs[1]["steps"][0]["replayedFromCassette"], true);
 

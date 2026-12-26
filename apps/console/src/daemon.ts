@@ -1,10 +1,10 @@
 import {
   type JsonValue,
   liveCallPath,
-  parseTraceBundle,
-  parseTraceRun,
-  type TraceBundle,
-  type TraceRun,
+  parseRunList,
+  parseRunOutline,
+  type RunOutline,
+  type StepOutline,
   type TraceStep,
 } from '@lumen-trace/core';
 
@@ -38,9 +38,13 @@ export interface ForkRequest {
   readonly request: JsonValue;
 }
 
+/** Payloads kept after they were fetched, most recently used last. */
+const KEPT_PAYLOADS = 64;
+
 /** Client of the daemon's `/api/`; see `crates/lumen-trace-recorder/src/daemon.rs`. */
 export class DaemonClient {
   readonly link: DaemonLink;
+  private readonly payloads = new Map<string, Promise<JsonValue>>();
 
   constructor(link: DaemonLink) {
     this.link = link;
@@ -50,18 +54,47 @@ export class DaemonClient {
     return (await this.call('/api/status', { signal })) as DaemonStatus;
   }
 
-  async bundle(signal?: AbortSignal): Promise<TraceBundle> {
-    return parseTraceBundle(await this.call('/api/bundle', { signal }));
+  /** Every run in the archive. Payloads stay behind: `step` fetches a step's. */
+  async runs(signal?: AbortSignal): Promise<readonly RunOutline[]> {
+    return parseRunList(await this.call('/api/runs', { signal }));
+  }
+
+  /** `outline` with its request and response. */
+  async step(outline: StepOutline): Promise<TraceStep> {
+    const { requestHash, responseHash, ...summary } = outline;
+    const [request, response] = await Promise.all([
+      this.payload(requestHash),
+      this.payload(responseHash),
+    ]);
+    return { ...summary, request, response };
+  }
+
+  /** The payload stored under a digest, which never changes and so is fetched once. */
+  private payload(hash: string): Promise<JsonValue> {
+    const known = this.payloads.get(hash);
+    const payload =
+      known ??
+      this.call(`/api/payloads/${hash}`, { signal: undefined }).then((json) => json as JsonValue);
+    this.payloads.delete(hash);
+    this.payloads.set(hash, payload);
+    if (!known) {
+      payload.catch(() => this.payloads.delete(hash));
+      for (const oldest of this.payloads.keys()) {
+        if (this.payloads.size <= KEPT_PAYLOADS) break;
+        this.payloads.delete(oldest);
+      }
+    }
+    return payload;
   }
 
   /** Runs the fork's step live and returns the recorded run. Aborting stops the provider's answer. */
-  async fork(request: ForkRequest, signal?: AbortSignal): Promise<TraceRun> {
+  async fork(request: ForkRequest, signal?: AbortSignal): Promise<RunOutline> {
     const answer = (await this.call('/api/forks', {
       method: 'POST',
       body: JSON.stringify(request),
       signal,
     })) as { readonly run?: unknown };
-    return parseTraceRun(answer.run);
+    return parseRunOutline(answer.run);
   }
 
   private async call(

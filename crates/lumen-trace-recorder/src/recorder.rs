@@ -81,7 +81,17 @@ struct Job {
 
 enum Message {
     Step(Box<Job>),
+    /// Work that ends in a step, such as parsing the bodies it is made of.
+    Prepare(Box<dyn FnOnce() -> Prepared + Send>),
     Notice(String),
+}
+
+/// What [`RecorderHandle::record_prepared`]'s work came to.
+#[derive(Debug, Default)]
+pub struct Prepared {
+    pub step: Option<StepInput>,
+    /// What the user should know about it.
+    pub notice: Option<String>,
 }
 
 /// How often a step the archive cannot take is tried again, after 1, 2, 4… seconds: a full disk or a lock
@@ -114,6 +124,12 @@ impl RecorderHandle {
     /// recorder has stopped are dropped.
     pub fn record(&self, step: StepInput) {
         self.send(step, None, None);
+    }
+
+    /// Records the step `prepare` makes, which runs on the writer thread: parsing megabytes of JSON for
+    /// the archive then takes no time from the thread that relays them.
+    pub fn record_prepared(&self, prepare: impl FnOnce() -> Prepared + Send + 'static) {
+        let _ = self.sender.send(Message::Prepare(Box::new(prepare)));
     }
 
     /// Tells the recorder's observer something about the recording.
@@ -244,6 +260,25 @@ impl Writer {
             });
             match receiver.recv_timeout(wait) {
                 Ok(Message::Notice(text)) => self.observe(RecordOutcome::Notice(&text)),
+                Ok(Message::Prepare(prepare)) => {
+                    let Prepared { step, notice } = prepare();
+                    if let Some(text) = notice {
+                        self.observe(RecordOutcome::Notice(&text));
+                    }
+                    if let Some(job) = step.and_then(|step| {
+                        self.write(
+                            Box::new(Job {
+                                step,
+                                same_call: None,
+                                not_before: None,
+                                failures: 0,
+                            }),
+                            true,
+                        )
+                    }) {
+                        delayed.push(job);
+                    }
+                }
                 Ok(Message::Step(job)) => {
                     let waits = if job.not_before.is_some_and(|due| due > Instant::now()) {
                         Some(job)

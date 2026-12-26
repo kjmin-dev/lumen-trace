@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -37,9 +38,8 @@ class ArchiveTest(unittest.TestCase):
     def test_the_sample_archive_reads_as_its_exported_bundle(self) -> None:
         # `sample.trace` holds a chunked payload as well as deflated and plain ones.
         bundle = read_trace_archive(FIXTURES / "sample.trace")
-        exported = json.loads((FIXTURES / "sample-bundle.json").read_text(encoding="utf-8"))
-        self.assertEqual(bundle.to_json(), exported)
         self.assertEqual(load_trace_bundle(FIXTURES / "sample-bundle.json"), bundle)
+        self.assertEqual(load_trace_bundle(json.loads(json.dumps(bundle.to_json()))), bundle)
         db = sqlite3.connect(FIXTURES / "sample.trace")
         self.addCleanup(db.close)
         codecs = {row[0] for row in db.execute("SELECT codec FROM blobs")}
@@ -53,6 +53,28 @@ class ArchiveTest(unittest.TestCase):
                         compute_cassette_key(step.kind, step.model_or_server, step.request),
                         step.cassette_key,
                     )
+
+    def test_a_manifest_in_groups_is_joined(self) -> None:
+        path = self.copy()
+        before = read_trace_archive(path)
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        with db:
+            for digest, manifest in db.execute(
+                "SELECT sha256, payload FROM blobs WHERE codec = 'chunked'"
+            ).fetchall():
+                groups = [manifest[:64], manifest[64:]]
+                hashes = [hashlib.sha256(group).digest() for group in groups]
+                for name, group in zip(hashes, groups, strict=True):
+                    db.execute(
+                        "INSERT INTO chunks VALUES (?, 'none', ?, ?)",
+                        (name.hex(), len(group), group),
+                    )
+                db.execute(
+                    "UPDATE blobs SET codec = 'grouped', payload = ? WHERE sha256 = ?",
+                    (b"".join(hashes), digest),
+                )
+        self.assertEqual(read_trace_archive(path), before)
 
     def test_tampered_payloads_are_refused(self) -> None:
         path = self.copy()
@@ -83,6 +105,10 @@ class ArchiveTest(unittest.TestCase):
         exported = json.loads((FIXTURES / "sample-bundle.json").read_text(encoding="utf-8"))
         exported["runs"][0]["steps"][0]["kind"] = "teleport"
         with self.assertRaisesRegex(TraceArchiveError, r"\$\.runs\[0\]\.steps\[0\]\.kind"):
+            load_trace_bundle(exported)
+        exported = json.loads((FIXTURES / "sample-bundle.json").read_text(encoding="utf-8"))
+        exported["payloads"].clear()
+        with self.assertRaisesRegex(TraceArchiveError, r"steps\[0\]: no payload"):
             load_trace_bundle(exported)
         with self.assertRaisesRegex(TraceArchiveError, "format"):
             load_trace_bundle({"format": "other"})

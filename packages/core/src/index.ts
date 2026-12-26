@@ -16,8 +16,11 @@ export {
   walFreeCopy,
 } from './archive.js';
 export {
+  parseRunList,
+  parseRunOutline,
   parseTraceBundle,
   parseTraceRun,
+  RUN_LIST_FORMAT,
   TRACE_BUNDLE_FORMAT,
   TRACE_BUNDLE_VERSION,
   type TraceBundle,
@@ -37,6 +40,7 @@ export {
   diffJson,
   type DiffKind,
   diffText,
+  forkedSteps,
   type JsonChange,
   type StepComparison,
   type TextSegment,
@@ -58,8 +62,12 @@ export type {
   JsonValue,
   LiveExecutor,
   LiveStepResult,
+  RunOutline,
+  RunSummary,
   StepExecutionRequest,
   StepKind,
+  StepOutline,
+  StepSummary,
   TraceRun,
   TraceStep,
 } from './types.js';
