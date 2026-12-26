@@ -65,7 +65,12 @@ impl PrefixHasher {
     }
 }
 
+/// How many bytes `a` and `b` begin with in common.
 fn shared_len(a: &[u8], b: &[u8]) -> usize {
+    // Most parts are repeated whole, and comparing slices is much faster than looking for where they part.
+    if a.starts_with(b) {
+        return b.len();
+    }
     let blocks = std::iter::zip(a.as_chunks::<256>().0, b.as_chunks::<256>().0)
         .take_while(|(a, b)| a == b)
         .count()

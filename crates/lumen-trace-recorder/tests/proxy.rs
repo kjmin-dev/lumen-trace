@@ -250,6 +250,28 @@ fn oversized_requests_are_refused_before_reaching_the_upstream() {
     assert_eq!(archive.summarize_runs().expect("runs")[0].step_count, 0);
 }
 
+/// A server that closes a connection with unread bytes resets it, and the client may never see the answer.
+#[test]
+fn refusals_reach_clients_that_are_still_sending() {
+    let harness = Harness::start(
+        vec![Route::new("openai", "http://127.0.0.1:9").expect("route")],
+        1 << 20,
+    );
+    let body = vec![b'x'; 200_000];
+    for _ in 0..40 {
+        for (path, expected) in [("/nowhere/v1/messages", 404), ("/v1/traces", 415)] {
+            let (status, _, answer) =
+                harness.exchange("POST", path, &[("content-type", "text/plain")], &body);
+            assert_eq!(status, expected);
+            assert!(!answer.is_empty(), "{path}");
+        }
+    }
+    assert_eq!(
+        harness.stop().summarize_runs().expect("runs")[0].step_count,
+        0
+    );
+}
+
 /// Reads an HTTP/1.1 response written with `connection: close`, de-chunking the body.
 fn read_response(reader: &mut impl BufRead) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let mut status = String::new();
