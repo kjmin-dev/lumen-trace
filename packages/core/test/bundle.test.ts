@@ -40,6 +40,22 @@ describe('parseTraceBundle', () => {
     expect(root?.steps[0]?.cassetteKey).toMatch(/^[0-9a-f]{64}$/);
   });
 
+  it('shares a payload between the steps that name it', () => {
+    const [root, fork] = parseTraceBundle(raw).runs;
+    expect(fork?.steps[0]?.request).toBe(root?.steps[0]?.request);
+  });
+
+  it('reads the first layout, which wrote payloads in the steps', () => {
+    const bundle = parseTraceBundle(raw);
+    const inline: unknown = JSON.parse(JSON.stringify({ ...bundle, version: 1 }));
+    expect(parseTraceBundle(inline)).toEqual(bundle);
+    const steps = (inline as { runs: { steps: { [key: string]: unknown }[] }[] }).runs[0]?.steps;
+    delete steps?.[2]?.['response'];
+    expect((thrown(() => parseTraceBundle(inline)) as TraceBundleError).path).toBe(
+      '$.runs[0].steps[2].response',
+    );
+  });
+
   it('accepts tool calls and embeddings recorded from OpenTelemetry spans', () => {
     const withKinds = mutated((b) => {
       const steps = b.runs[0]?.['steps'] as { [key: string]: unknown }[];
@@ -58,7 +74,7 @@ describe('parseTraceBundle', () => {
 
   it.each([
     ['wrong format', mutated((b) => Object.assign(b, { format: 'other' })), '$.format'],
-    ['future version', mutated((b) => Object.assign(b, { version: 2 })), '$.version'],
+    ['future version', mutated((b) => Object.assign(b, { version: 99 })), '$.version'],
     [
       'unknown step kind',
       mutated((b) => {
@@ -76,12 +92,20 @@ describe('parseTraceBundle', () => {
       '$.runs[0].steps[1].inputTokens',
     ],
     [
+      'missing payload',
+      mutated((b) => {
+        const steps = b.runs[0]?.['steps'] as { [key: string]: unknown }[];
+        if (steps[1]) steps[1]['requestHash'] = 'beef';
+      }),
+      '$.runs[0].steps[1].requestHash',
+    ],
+    [
       'missing response',
       mutated((b) => {
         const steps = b.runs[0]?.['steps'] as { [key: string]: unknown }[];
-        if (steps[2]) delete steps[2]['response'];
+        if (steps[2]) delete steps[2]['responseHash'];
       }),
-      '$.runs[0].steps[2].response',
+      '$.runs[0].steps[2].responseHash',
     ],
     [
       'steps out of order',

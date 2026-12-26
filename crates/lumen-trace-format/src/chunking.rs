@@ -67,8 +67,59 @@ pub fn chunks(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// Payloads with at least this many chunks have their manifest cut into groups of digests.
+pub const GROUPING_THRESHOLD: usize = 64;
+/// A group holds at least this many digests, unless it is the last.
+const MIN_GROUP: usize = 4;
+const MAX_GROUP: usize = 64;
+
+/// Splits a manifest into consecutive groups where the digests themselves say to, about 12 to a group, so
+/// the conversation prefix that every request of a session repeats is the same groups each time, and what
+/// a request adds to the archive does not grow with the session.
+pub fn groups(digests: &[[u8; 32]]) -> Vec<&[[u8; 32]]> {
+    let mut out = Vec::with_capacity(digests.len() / MIN_GROUP + 1);
+    let mut rest = digests;
+    while !rest.is_empty() {
+        let cut = rest
+            .iter()
+            .take(MAX_GROUP)
+            .enumerate()
+            .skip(MIN_GROUP - 1)
+            .find(|(_, digest)| digest[0].trailing_zeros() >= 3)
+            .map_or(rest.len().min(MAX_GROUP), |(at, _)| at + 1);
+        let (group, tail) = rest.split_at(cut);
+        out.push(group);
+        rest = tail;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn groups_cover_the_manifest_and_survive_an_append() {
+        let digest = |i: u32| -> [u8; 32] { sha2::Sha256::digest(i.to_le_bytes()).into() };
+        let all: Vec<[u8; 32]> = (0..500).map(digest).collect();
+        let parts = groups(&all);
+        assert_eq!(parts.concat(), all);
+        assert!(parts.iter().all(|group| group.len() <= MAX_GROUP));
+        assert!(
+            parts.len() > 500 / 20 && parts.len() < 500 / 6,
+            "{}",
+            parts.len()
+        );
+        let shorter = groups(&all[..450]);
+        let same = shorter
+            .iter()
+            .zip(&parts)
+            .take_while(|(a, b)| a == b)
+            .count();
+        assert!(same + 1 >= shorter.len(), "only the last group may differ");
+        assert_eq!(groups(&[]).len(), 0);
+    }
+
+    use sha2::Digest as _;
+
     use super::*;
 
     fn pseudo_text(len: usize, seed: u64) -> Vec<u8> {

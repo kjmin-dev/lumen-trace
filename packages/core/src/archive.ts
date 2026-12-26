@@ -1,9 +1,4 @@
-import {
-  parseTraceBundle,
-  TRACE_BUNDLE_FORMAT,
-  TRACE_BUNDLE_VERSION,
-  type TraceBundle,
-} from './bundle.js';
+import { bundleOf, type TraceBundle } from './bundle.js';
 
 /** A value SQLite returns to JavaScript (`sql.js` and `node:sqlite` both use these). */
 export type SqlValue = string | number | bigint | Uint8Array | null;
@@ -53,7 +48,7 @@ export function walFreeCopy(file: Uint8Array): Uint8Array {
 }
 
 /** Newest `.trace` schema version this reader understands. */
-export const TRACE_SCHEMA_VERSION = 2;
+export const TRACE_SCHEMA_VERSION = 3;
 
 export class TraceArchiveError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -148,15 +143,21 @@ export async function readTraceArchive(
       } catch (error) {
         throw corrupt('invalid deflate stream', error);
       }
-    } else if (codec === 'chunked' && resolveChunk) {
-      if (stored.length % DIGEST_BYTES !== 0) {
-        throw corrupt(`chunk manifest of ${stored.length} bytes is not a list of SHA-256 digests`);
-      }
-      const parts: Promise<Uint8Array>[] = [];
-      for (let at = 0; at < stored.length; at += DIGEST_BYTES) {
-        parts.push(resolveChunk(hex(stored.subarray(at, at + DIGEST_BYTES))));
-      }
-      decoded = concat(await Promise.all(parts));
+    } else if ((codec === 'chunked' || codec === 'grouped') && resolveChunk) {
+      const join = async (manifest: Uint8Array): Promise<Uint8Array> => {
+        if (manifest.length % DIGEST_BYTES !== 0) {
+          throw corrupt(
+            `chunk manifest of ${manifest.length} bytes is not a list of SHA-256 digests`,
+          );
+        }
+        const parts: Promise<Uint8Array>[] = [];
+        for (let at = 0; at < manifest.length; at += DIGEST_BYTES) {
+          parts.push(resolveChunk(hex(manifest.subarray(at, at + DIGEST_BYTES))));
+        }
+        return concat(await Promise.all(parts));
+      };
+      // A grouped payload's manifest is itself cut into chunks.
+      decoded = await join(codec === 'grouped' ? await join(stored) : stored);
     } else {
       throw corrupt(`unsupported codec \`${codec}\``);
     }
@@ -261,5 +262,5 @@ export async function readTraceArchive(
     }),
   );
   // The bundle parser applies the same structural checks an exported bundle gets.
-  return parseTraceBundle({ format: TRACE_BUNDLE_FORMAT, version: TRACE_BUNDLE_VERSION, runs });
+  return bundleOf(runs);
 }

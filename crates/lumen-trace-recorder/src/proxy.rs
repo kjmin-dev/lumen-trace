@@ -41,7 +41,7 @@ use crate::genai::{self, SpanStep};
 use crate::mcp::{McpSession, lock};
 use crate::otlp;
 use crate::pricing::{PriceTable, PricingOptions};
-use crate::recorder::{RecorderHandle, now_ms};
+use crate::recorder::{Prepared, RecorderHandle, now_ms};
 
 /// What a route's upstream speaks, which decides how its calls are recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,25 +543,58 @@ impl ProxyState {
 
 /// A call being recorded: what the client asked, and when.
 pub(crate) struct CallRecord {
-    name: String,
+    method: http::Method,
+    path: String,
     /// The route the call took, recorded with its response so a fork can take it again.
     route: String,
-    kind: StepKind,
-    model: String,
-    request: Value,
+    request: CallRequest,
     started_at_ms: i64,
     clock: Instant,
 }
 
+/// The JSON object a call sent.
+enum CallRequest {
+    Parsed(Value),
+    /// The body as it arrived, parsed only when the call is recorded.
+    Sent {
+        body: Bytes,
+        encoding: Option<String>,
+        limit: usize,
+    },
+}
+
+impl CallRequest {
+    /// The object, `None` for JSON of another kind or no JSON at all, or why the body cannot be read.
+    fn parse(self) -> Result<Option<Value>, String> {
+        let parsed = match self {
+            Self::Parsed(request) => return Ok(Some(request)),
+            Self::Sent {
+                body,
+                encoding: None,
+                ..
+            } => serde_json::from_slice::<Value>(&body),
+            Self::Sent {
+                body,
+                encoding,
+                limit,
+            } => serde_json::from_slice(&otlp::decode_content_encoding(
+                encoding.as_deref(),
+                &body,
+                limit,
+            )?),
+        };
+        Ok(parsed.ok().filter(Value::is_object))
+    }
+}
+
 impl CallRecord {
-    /// The record of a call to `path` on `route` that starts now.
-    pub(crate) fn start(method: &http::Method, route: &str, path: &str, request: Value) -> Self {
+    /// The record of a POST of `request` to `path` on `route` that starts now.
+    pub(crate) fn start(route: &str, path: &str, request: Value) -> Self {
         Self {
-            name: format!("{method} {path}"),
+            method: http::Method::POST,
+            path: path.to_owned(),
             route: route.to_owned(),
-            kind: kind_of(path),
-            model: model_of(&request, path).unwrap_or_else(|| route.to_owned()),
-            request,
+            request: CallRequest::Parsed(request),
             started_at_ms: now_ms(),
             clock: Instant::now(),
         }
@@ -593,11 +626,16 @@ impl PendingCall {
 
     fn record(&mut self, status: Option<StatusCode>, ending: Ending) {
         if let Some(call) = self.call.take() {
-            let mut response = status.map_or_else(Map::new, status_of);
-            ending.note(&mut response);
-            let (step, _) =
-                call.into_step(response, None, TokenUsage::default(), &self.prices.table);
-            self.recorder.record(step);
+            let duration = call.clock.elapsed();
+            let prices = Arc::clone(&self.prices.table);
+            self.recorder.record_prepared(move || {
+                let mut response = status.map_or_else(Map::new, status_of);
+                ending.note(&mut response);
+                prepared(
+                    call.into_step(response, None, TokenUsage::default(), duration, &prices),
+                    None,
+                )
+            });
         }
     }
 }
@@ -609,31 +647,42 @@ impl Drop for PendingCall {
     }
 }
 
-/// The JSON object a call sent, or `None` for anything else (model listings, file uploads), which is
-/// relayed without being recorded. A compressed body is inflated for the record only.
-fn recordable_request(
-    state: &ProxyState,
-    headers: &HeaderMap,
-    body: &Bytes,
-    path: &str,
-) -> Option<Value> {
-    let encoding = headers
-        .get(header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok());
-    let parsed = if encoding.is_none() {
-        serde_json::from_slice::<Value>(body)
-    } else {
-        match otlp::decode_content_encoding(encoding, body, state.max_request_bytes) {
-            Ok(inflated) => serde_json::from_slice(&inflated),
-            Err(reason) => {
-                state.recorder.notice(format!(
-                    "a call to {path} was forwarded but not recorded: {reason}"
-                ));
-                return None;
+/// Whether a body may be the JSON object a recorded call sends. Anything else (model listings, file
+/// uploads) is relayed without being recorded.
+fn may_be_recorded(headers: &HeaderMap, body: &[u8]) -> bool {
+    !body.is_empty()
+        && (headers.contains_key(header::CONTENT_ENCODING)
+            || body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{'))
+}
+
+/// What a call came to, with a notice if it cannot be recorded, or is recorded without a price `unpriced`
+/// has not mentioned yet.
+fn prepared(
+    recorded: Result<Option<PricedStep>, String>,
+    unpriced: Option<&Mutex<HashSet<String>>>,
+) -> Prepared {
+    match recorded {
+        Err(reason) => Prepared {
+            step: None,
+            notice: Some(reason),
+        },
+        Ok(None) => Prepared::default(),
+        Ok(Some(PricedStep { step, priced })) => {
+            let model = &step.model_or_server;
+            let news = !priced
+                && step.input_tokens + step.output_tokens > 0
+                && unpriced.is_some_and(|told| lock(told).insert(model.clone()));
+            let notice = news.then(|| {
+                format!(
+                    "no price for model `{model}`: its calls are recorded with cost 0 (add it with --prices)"
+                )
+            });
+            Prepared {
+                step: Some(step),
+                notice,
             }
         }
-    };
-    parsed.ok().filter(Value::is_object)
+    }
 }
 
 async fn handle(state: Arc<ProxyState>, request: Request<RequestBody>) -> Response<ProxyBody> {
@@ -693,13 +742,22 @@ async fn handle(state: Arc<ProxyState>, request: Request<RequestBody>) -> Respon
     }
 
     let call = PendingCall {
-        call: recordable_request(&state, &parts.headers, &body, rest).map(|request_json| {
-            CallRecord {
-                // The call began when its head arrived, before its body was read.
-                started_at_ms,
-                clock,
-                ..CallRecord::start(&parts.method, &resolved.route.name, rest, request_json)
-            }
+        call: may_be_recorded(&parts.headers, &body).then(|| CallRecord {
+            method: parts.method.clone(),
+            path: rest.to_owned(),
+            route: resolved.route.name.clone(),
+            request: CallRequest::Sent {
+                // Shares the bytes that are sent; nothing is copied.
+                body: body.clone(),
+                encoding: parts
+                    .headers
+                    .get(header::CONTENT_ENCODING)
+                    .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()),
+                limit: state.max_request_bytes,
+            },
+            // The call began when its head arrived, before its body was read.
+            started_at_ms,
+            clock,
         }),
         recorder: state.recorder.clone(),
         prices: state.prices.clone(),
@@ -1141,18 +1199,19 @@ impl FrameObserver for LlmObserver {
     }
 
     fn finish(self: Box<Self>, ending: Ending) {
-        let this = *self;
-        let (step, priced) = this.capture.finish(this.status, ending, &this.prices.table);
-        if !priced
-            && step.input_tokens + step.output_tokens > 0
-            && lock(&this.prices.unpriced).insert(step.model_or_server.clone())
-        {
-            this.recorder.notice(format!(
-                "no price for model `{}`: its calls are recorded with cost 0 (add it with --prices)",
-                step.model_or_server
-            ));
-        }
-        this.recorder.record(step);
+        let Self {
+            capture,
+            status,
+            recorder,
+            prices,
+        } = *self;
+        let duration = capture.call.clock.elapsed();
+        recorder.record_prepared(move || {
+            prepared(
+                capture.finish(status, ending, duration, &prices.table),
+                Some(&prices.unpriced),
+            )
+        });
     }
 }
 
@@ -1286,13 +1345,15 @@ impl Capture {
         }
     }
 
-    /// The step of the finished call, and whether its cost is known.
+    /// The step of the call that ended after `duration`, or `None` if it did not send a JSON object; an
+    /// error says why its request cannot be read.
     pub(crate) fn finish(
         self,
         status: StatusCode,
         ending: Ending,
+        duration: Duration,
         prices: &PriceTable,
-    ) -> (StepInput, bool) {
+    ) -> Result<Option<PricedStep>, String> {
         let mut response = status_of(status);
         let (ttft_ms, usage) = match self.body {
             CapturedBody::Stream(tap) => {
@@ -1340,44 +1401,64 @@ impl Capture {
             }
         };
         ending.note(&mut response);
-        self.call.into_step(response, ttft_ms, usage, prices)
+        self.call
+            .into_step(response, ttft_ms, usage, duration, prices)
     }
 }
 
+/// A recorded call, and whether its cost is known.
+pub(crate) struct PricedStep {
+    pub(crate) step: StepInput,
+    priced: bool,
+}
+
 impl CallRecord {
-    /// The step of the call, and whether its cost is known.
     fn into_step(
         self,
         mut response: Map<String, Value>,
         ttft_ms: Option<u32>,
         usage: TokenUsage,
+        duration: Duration,
         prices: &PriceTable,
-    ) -> (StepInput, bool) {
+    ) -> Result<Option<PricedStep>, String> {
+        let request = self.request.parse().map_err(|reason| {
+            format!(
+                "a call to {} was forwarded but not recorded: {reason}",
+                self.path
+            )
+        })?;
+        let Some(request) = request else {
+            return Ok(None);
+        };
+        let model = model_of(&request, &self.path).unwrap_or_else(|| self.route.clone());
         response.insert("route".to_owned(), Value::from(self.route));
         let tokens = |count: Option<u64>| u32::try_from(count.unwrap_or(0)).unwrap_or(u32::MAX);
         // Priced at list price when the table knows the model, unless the provider reported the cost.
         let cost = prices.cost_microdollars(
-            &self.model,
+            &model,
             &usage,
-            PricingOptions::of_request(&self.request),
+            PricingOptions::of_request(&request),
             self.started_at_ms,
         );
         let step = StepInput {
             step_index: 0,
-            kind: self.kind,
-            name: self.name,
-            model_or_server: self.model,
+            kind: kind_of(&self.path),
+            name: format!("{} {}", self.method, self.path),
+            model_or_server: model,
             started_at_ms: self.started_at_ms,
-            duration_ms: u32::try_from(self.clock.elapsed().as_millis()).unwrap_or(u32::MAX),
+            duration_ms: u32::try_from(duration.as_millis()).unwrap_or(u32::MAX),
             ttft_ms,
             input_tokens: tokens(usage.input_tokens),
             output_tokens: tokens(usage.output_tokens),
             cost_microdollars: cost.unwrap_or(0),
             replayed_from_cassette: false,
-            request_json: self.request,
+            request_json: request,
             response_json: Value::Object(response),
         };
-        (step, cost.is_some())
+        Ok(Some(PricedStep {
+            step,
+            priced: cost.is_some(),
+        }))
     }
 }
 
@@ -1455,7 +1536,7 @@ pub(crate) fn json_response(status: StatusCode, body: &Value) -> Response<ProxyB
     bytes_response(status, "application/json", Bytes::from(body.to_string()))
 }
 
-fn bytes_response(
+pub(crate) fn bytes_response(
     status: StatusCode,
     content_type: &'static str,
     body: Bytes,

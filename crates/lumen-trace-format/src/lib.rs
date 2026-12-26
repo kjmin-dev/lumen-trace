@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,8 +22,15 @@ use prefix::PrefixHasher;
 use spans::SpanReader;
 
 /// Version 2 added the `chunks` table and the `chunked` blob codec. Opening a version 1 archive upgrades
-/// it in place (the change is additive); archives newer than this build are refused.
-pub const TRACE_SCHEMA_VERSION: u32 = 2;
+/// it in place (the change is additive); archives newer than this build are refused. Version 3 added the
+/// `grouped` codec and the index spans are matched with; both are additive too.
+pub const TRACE_SCHEMA_VERSION: u32 = 3;
+
+/// Identifies a bundle [`TraceArchive::export_bundle`] writes; `parseTraceBundle` in `@lumen-trace/core`
+/// checks both fields.
+pub const BUNDLE_FORMAT: &str = "lumen-trace.bundle";
+/// Version 2 writes every distinct payload once and names it by digest in the steps.
+pub const BUNDLE_VERSION: u32 = 2;
 
 /// How long a write waits for another connection's write transaction before failing with `SQLITE_BUSY`.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -168,6 +176,8 @@ pub enum BlobCodec {
     Deflate,
     /// The payload is a manifest: the 32-byte SHA-256 digests of the blob's chunks, in order.
     Chunked,
+    /// The payload lists the digests of chunks that, joined, are the manifest `Chunked` would hold.
+    Grouped,
 }
 
 impl BlobCodec {
@@ -176,6 +186,7 @@ impl BlobCodec {
             Self::None => "none",
             Self::Deflate => "deflate",
             Self::Chunked => "chunked",
+            Self::Grouped => "grouped",
         }
     }
 
@@ -184,6 +195,7 @@ impl BlobCodec {
             "none" => Ok(Self::None),
             "deflate" => Ok(Self::Deflate),
             "chunked" => Ok(Self::Chunked),
+            "grouped" => Ok(Self::Grouped),
             other => Err(TraceFormatError::UnsupportedCodec(other.to_owned())),
         }
     }
@@ -729,7 +741,11 @@ impl TraceArchive {
              -- positions, and ordering by time inside the key makes the newest recording the first entry.
              DROP INDEX IF EXISTS idx_steps_cassette;
              CREATE INDEX IF NOT EXISTS idx_steps_live_cassette
-                 ON steps(cassette_key, started_at_ms) WHERE replayed_from_cassette = 0;",
+                 ON steps(cassette_key, started_at_ms) WHERE replayed_from_cassette = 0;
+
+             -- Every span is looked up among the calls of its kind that started when it did.
+             CREATE INDEX IF NOT EXISTS idx_steps_live_start
+                 ON steps(run_id, kind, started_at_ms) WHERE replayed_from_cassette = 0;",
         )?;
         let stored: Option<String> = tx
             .query_row(
@@ -792,7 +808,8 @@ impl TraceArchive {
 
     /// Stores `raw` under its SHA-256 digest (once) and returns the digest. Payloads of at least 16 KiB
     /// are split into content-defined chunks stored once each across the whole archive, so a prompt
-    /// prefix every request repeats costs its bytes a single time.
+    /// prefix every request repeats costs its bytes a single time. A payload of very many chunks has its
+    /// list of them stored the same way.
     pub fn put_blob(&mut self, raw: &[u8]) -> Result<String, TraceFormatError> {
         let digest = sha256_hex(raw);
         let exists: Option<i64> = self
@@ -807,7 +824,7 @@ impl TraceArchive {
         let tx = self.conn.transaction()?;
         let (codec, stored) = if raw.len() >= chunking::CHUNKING_THRESHOLD {
             let parts = chunking::chunks(raw);
-            let mut manifest = Vec::with_capacity(parts.len() * 32);
+            let mut manifest: Vec<[u8; 32]> = Vec::with_capacity(parts.len());
             let mut insert_chunk = tx.prepare_cached(
                 "INSERT OR IGNORE INTO chunks (sha256, codec, raw_size, payload) VALUES (?1, ?2, ?3, ?4)",
             )?;
@@ -820,10 +837,25 @@ impl TraceArchive {
                     part.len() as i64,
                     chunk_payload
                 ])?;
-                manifest.extend_from_slice(&chunk_digest);
+                manifest.push(chunk_digest);
             }
-            drop(insert_chunk);
-            (BlobCodec::Chunked, manifest)
+            if manifest.len() >= chunking::GROUPING_THRESHOLD {
+                let mut group_digests = Vec::new();
+                for group in chunking::groups(&manifest) {
+                    let group = group.as_flattened();
+                    let group_digest = sha256(group);
+                    insert_chunk.execute(params![
+                        hex_encode(&group_digest),
+                        BlobCodec::None.as_str(),
+                        group.len() as i64,
+                        group
+                    ])?;
+                    group_digests.extend_from_slice(&group_digest);
+                }
+                (BlobCodec::Grouped, group_digests)
+            } else {
+                (BlobCodec::Chunked, manifest.as_flattened().to_vec())
+            }
         } else {
             encode_leaf(raw)?
         };
@@ -1399,17 +1431,21 @@ impl TraceArchive {
             .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get::<_, i64>(0))? as u64)
     }
 
-    /// Every run with its steps and their verified request/response payloads, in the JSON shape of
-    /// `TraceRun` from `@lumen-trace/core`.
-    pub fn export_runs(&self) -> Result<Vec<ExportedRun>, TraceFormatError> {
-        self.summarize_runs()?
+    /// Every run and its steps, each step naming its payloads by digest instead of holding them.
+    pub fn outline_runs(&self) -> Result<Vec<RunOutline>, TraceFormatError> {
+        // One transaction: a recorder may be appending to or renumbering a run meanwhile.
+        let tx = self.conn.unchecked_transaction()?;
+        let runs = self
+            .summarize_runs()?
             .into_iter()
-            .map(|summary| self.export(summary.metadata))
-            .collect()
+            .map(|summary| self.outline(summary.metadata))
+            .collect();
+        tx.commit()?;
+        runs
     }
 
-    /// One run as [`Self::export_runs`] gives it, or `None` when it does not exist.
-    pub fn export_run(&self, run_id: &str) -> Result<Option<ExportedRun>, TraceFormatError> {
+    /// One run as [`Self::outline_runs`] gives it, or `None` when it does not exist.
+    pub fn outline_run(&self, run_id: &str) -> Result<Option<RunOutline>, TraceFormatError> {
         self.conn
             .query_row(
                 "SELECT run_id, agent_name, created_at_ms, parent_run_id, fork_step_index
@@ -1426,34 +1462,32 @@ impl TraceArchive {
                 },
             )
             .optional()?
-            .map(|metadata| self.export(metadata))
+            .map(|metadata| self.outline(metadata))
             .transpose()
     }
 
-    fn export(&self, meta: RunMetadata) -> Result<ExportedRun, TraceFormatError> {
+    fn outline(&self, meta: RunMetadata) -> Result<RunOutline, TraceFormatError> {
         let steps = self
             .list_steps(&meta.run_id)?
             .into_iter()
-            .map(|step| {
-                Ok(ExportedStep {
-                    step_index: step.step_index,
-                    kind: step.kind,
-                    request: self.get_json_blob(&step.request_hash)?,
-                    response: self.get_json_blob(&step.response_hash)?,
-                    name: step.name,
-                    model_or_server: step.model_or_server,
-                    cassette_key: step.cassette_key,
-                    started_at_ms: step.started_at_ms,
-                    duration_ms: step.duration_ms,
-                    ttft_ms: step.ttft_ms,
-                    input_tokens: step.input_tokens,
-                    output_tokens: step.output_tokens,
-                    cost_microdollars: step.cost_microdollars,
-                    replayed_from_cassette: step.replayed_from_cassette,
-                })
+            .map(|step| StepOutline {
+                step_index: step.step_index,
+                kind: step.kind,
+                name: step.name,
+                model_or_server: step.model_or_server,
+                cassette_key: step.cassette_key,
+                started_at_ms: step.started_at_ms,
+                duration_ms: step.duration_ms,
+                ttft_ms: step.ttft_ms,
+                input_tokens: step.input_tokens,
+                output_tokens: step.output_tokens,
+                cost_microdollars: step.cost_microdollars,
+                replayed_from_cassette: step.replayed_from_cassette,
+                request_hash: step.request_hash,
+                response_hash: step.response_hash,
             })
-            .collect::<Result<Vec<_>, TraceFormatError>>()?;
-        Ok(ExportedRun {
+            .collect();
+        Ok(RunOutline {
             run_id: meta.run_id,
             agent_name: meta.agent_name,
             created_at_ms: meta.created_at_ms,
@@ -1463,14 +1497,88 @@ impl TraceArchive {
         })
     }
 
-    fn get_json_blob(&self, digest: &str) -> Result<Value, TraceFormatError> {
+    /// The whole archive as one JSON document for people and tools without SQLite: every run, and every
+    /// payload the steps name, verified and written once however many steps share it.
+    pub fn export_bundle(&self) -> Result<Vec<u8>, TraceFormatError> {
+        let runs = self.outline_runs()?;
+        let mut out = Vec::new();
+        write!(
+            out,
+            "{{\n\"format\": \"{BUNDLE_FORMAT}\",\n\"version\": {BUNDLE_VERSION},\n\"runs\": "
+        )?;
+        serde_json::to_writer_pretty(&mut out, &runs)?;
+        out.extend_from_slice(b",\n\"payloads\": {");
+        let mut written = HashSet::new();
+        for digest in runs
+            .iter()
+            .flat_map(|run| &run.steps)
+            .flat_map(|step| [&step.request_hash, &step.response_hash])
+        {
+            if !written.insert(digest) {
+                continue;
+            }
+            out.extend_from_slice(if written.len() == 1 { b"\n" } else { b",\n" });
+            write!(out, "\"{digest}\": ")?;
+            out.extend_from_slice(&self.json_payload(digest)?);
+        }
+        out.extend_from_slice(b"\n}\n}\n");
+        Ok(out)
+    }
+
+    /// The verified bytes of a payload, checked to be JSON.
+    fn json_payload(&self, digest: &str) -> Result<Vec<u8>, TraceFormatError> {
         let raw = self
             .get_blob(digest)?
             .ok_or_else(|| TraceFormatError::CorruptBlob {
                 digest: digest.to_owned(),
                 reason: "referenced by a step but not stored".to_owned(),
             })?;
-        Ok(serde_json::from_slice(&raw)?)
+        serde_json::from_slice::<serde::de::IgnoredAny>(&raw)?;
+        Ok(raw)
+    }
+
+    /// Every run with the payloads of each step parsed in place. Forks repeat their parent's payloads, so
+    /// this can be many times the size of the archive: [`Self::export_bundle`] is what to write out.
+    pub fn export_runs(&self) -> Result<Vec<ExportedRun>, TraceFormatError> {
+        self.outline_runs()?
+            .into_iter()
+            .map(|run| {
+                let steps = run
+                    .steps
+                    .into_iter()
+                    .map(|step| {
+                        Ok(ExportedStep {
+                            step_index: step.step_index,
+                            kind: step.kind,
+                            request: serde_json::from_slice(
+                                &self.json_payload(&step.request_hash)?,
+                            )?,
+                            response: serde_json::from_slice(
+                                &self.json_payload(&step.response_hash)?,
+                            )?,
+                            name: step.name,
+                            model_or_server: step.model_or_server,
+                            cassette_key: step.cassette_key,
+                            started_at_ms: step.started_at_ms,
+                            duration_ms: step.duration_ms,
+                            ttft_ms: step.ttft_ms,
+                            input_tokens: step.input_tokens,
+                            output_tokens: step.output_tokens,
+                            cost_microdollars: step.cost_microdollars,
+                            replayed_from_cassette: step.replayed_from_cassette,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, TraceFormatError>>()?;
+                Ok(ExportedRun {
+                    run_id: run.run_id,
+                    agent_name: run.agent_name,
+                    created_at_ms: run.created_at_ms,
+                    parent_run_id: run.parent_run_id,
+                    fork_step_index: run.fork_step_index,
+                    steps,
+                })
+            })
+            .collect()
     }
 }
 
@@ -1740,6 +1848,37 @@ pub struct IntegrityReport {
     pub step_references: u64,
 }
 
+/// A step as listings carry it, its payloads named by the digests they are stored under.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StepOutline {
+    pub step_index: u32,
+    pub kind: StepKind,
+    pub name: String,
+    pub model_or_server: String,
+    pub cassette_key: String,
+    pub started_at_ms: i64,
+    pub duration_ms: u32,
+    pub ttft_ms: Option<u32>,
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub cost_microdollars: u64,
+    pub replayed_from_cassette: bool,
+    pub request_hash: String,
+    pub response_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunOutline {
+    pub run_id: String,
+    pub agent_name: String,
+    pub created_at_ms: i64,
+    pub parent_run_id: Option<String>,
+    pub fork_step_index: Option<u32>,
+    pub steps: Vec<StepOutline>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportedStep {
@@ -1820,8 +1959,20 @@ fn verify_after(
     reader: &mut KeyReader,
 ) -> Result<usize, TraceFormatError> {
     let calls = calls.get(&row.digest).map_or(&[][..], Vec::as_slice);
-    if row.codec == BlobCodec::Chunked.as_str() {
-        let (manifest, extra) = row.payload.as_chunks::<32>();
+    let manifest = if row.codec == BlobCodec::Chunked.as_str() {
+        Some(Cow::Borrowed(&row.payload[..]))
+    } else if row.codec == BlobCodec::Grouped.as_str() {
+        let groups = row.payload.as_chunks::<32>().0.iter();
+        groups
+            .map(|group| chunks.get(group).map(Vec::as_slice))
+            .collect::<Option<Vec<_>>>()
+            .filter(|_| row.payload.len().is_multiple_of(32))
+            .map(|groups| Cow::Owned(groups.concat()))
+    } else {
+        None
+    };
+    if let Some(manifest) = manifest {
+        let (manifest, extra) = manifest.as_chunks::<32>();
         let parts: Option<Vec<&[u8]>> = manifest
             .iter()
             .map(|chunk| chunks.get(chunk).map(Vec::as_slice))
@@ -1977,41 +2128,54 @@ fn decode_verified_blob(
     payload: Vec<u8>,
     resolve_chunk: &mut ChunkResolver<'_>,
 ) -> Result<Vec<u8>, TraceFormatError> {
-    let corrupt = |reason: String| TraceFormatError::CorruptBlob {
-        digest: digest.to_owned(),
-        reason,
-    };
     let expected_len = expected_len(digest, raw_size)?;
     let decoded = match BlobCodec::parse(codec)? {
-        BlobCodec::Chunked => {
-            if payload.is_empty() || !payload.len().is_multiple_of(32) {
-                return Err(corrupt(format!(
-                    "chunk manifest of {} bytes is not a list of SHA-256 digests",
-                    payload.len()
-                )));
-            }
-            let mut out =
-                Vec::with_capacity(usize::try_from(expected_len).unwrap_or(0).min(1 << 24));
-            for chunk_digest in payload.as_chunks::<32>().0 {
-                let name = || hex_encode(chunk_digest);
-                match resolve_chunk(chunk_digest, &mut out) {
-                    Ok(true) => {}
-                    Ok(false) => return Err(corrupt(format!("chunk `{}` is missing", name()))),
-                    Err(err) if err.is_integrity_failure() => {
-                        return Err(corrupt(format!("chunk `{}`: {err}", name())));
-                    }
-                    Err(err) => return Err(err),
-                }
-                if out.len() as u64 > expected_len {
-                    return Err(corrupt(format!("chunks exceed raw_size {expected_len}")));
-                }
-            }
-            out
+        BlobCodec::Chunked => join_chunks(digest, &payload, expected_len, resolve_chunk)?,
+        BlobCodec::Grouped => {
+            // No chunk but the last is shorter than `MIN_CHUNK`, so this bounds the manifest.
+            let longest = (expected_len / chunking::MIN_CHUNK as u64 + 1) * 32;
+            let manifest = join_chunks(digest, &payload, longest, resolve_chunk)?;
+            join_chunks(digest, &manifest, expected_len, resolve_chunk)?
         }
         leaf => decode_leaf(digest, leaf, expected_len, payload)?,
     };
     check_decoded(digest, expected_len, &decoded)?;
     Ok(decoded)
+}
+
+/// The chunks `manifest` lists, joined; `limit` is the most bytes they may come to.
+fn join_chunks(
+    digest: &str,
+    manifest: &[u8],
+    limit: u64,
+    resolve_chunk: &mut ChunkResolver<'_>,
+) -> Result<Vec<u8>, TraceFormatError> {
+    let corrupt = |reason: String| TraceFormatError::CorruptBlob {
+        digest: digest.to_owned(),
+        reason,
+    };
+    if manifest.is_empty() || !manifest.len().is_multiple_of(32) {
+        return Err(corrupt(format!(
+            "chunk manifest of {} bytes is not a list of SHA-256 digests",
+            manifest.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(usize::try_from(limit).unwrap_or(0).min(1 << 24));
+    for chunk_digest in manifest.as_chunks::<32>().0 {
+        let name = || hex_encode(chunk_digest);
+        match resolve_chunk(chunk_digest, &mut out) {
+            Ok(true) => {}
+            Ok(false) => return Err(corrupt(format!("chunk `{}` is missing", name()))),
+            Err(err) if err.is_integrity_failure() => {
+                return Err(corrupt(format!("chunk `{}`: {err}", name())));
+            }
+            Err(err) => return Err(err),
+        }
+        if out.len() as u64 > limit {
+            return Err(corrupt(format!("chunks exceed {limit} bytes")));
+        }
+    }
+    Ok(out)
 }
 
 /// [`decode_verified_blob`] for a row that cannot reference chunks: a chunk, or a blob known to be a leaf.
@@ -2023,7 +2187,9 @@ fn decode_verified_leaf(
 ) -> Result<Vec<u8>, TraceFormatError> {
     let expected_len = expected_len(digest, raw_size)?;
     let decoded = match BlobCodec::parse(codec)? {
-        BlobCodec::Chunked => return Err(TraceFormatError::UnsupportedCodec(codec.to_owned())),
+        BlobCodec::Chunked | BlobCodec::Grouped => {
+            return Err(TraceFormatError::UnsupportedCodec(codec.to_owned()));
+        }
         leaf => decode_leaf(digest, leaf, expected_len, payload)?,
     };
     check_decoded(digest, expected_len, &decoded)?;
@@ -2067,7 +2233,7 @@ fn decode_leaf(
             }
             Ok(out)
         }
-        BlobCodec::Chunked => Err(TraceFormatError::UnsupportedCodec(
+        BlobCodec::Chunked | BlobCodec::Grouped => Err(TraceFormatError::UnsupportedCodec(
             codec.as_str().to_owned(),
         )),
     }
@@ -2713,6 +2879,155 @@ mod tests {
         assert_eq!(archive.get_blob(&b).expect("b"), Some(second.into_bytes()));
     }
 
+    /// `len` bytes of text that deflates poorly, the same for the same `seed`.
+    fn long_text(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                b'a' + (state >> 59) as u8 % 26
+            })
+            .collect()
+    }
+
+    /// A long session's requests each list hundreds of chunks. In groups, a list costs what is new in it.
+    #[test]
+    fn a_long_manifest_is_stored_in_groups_shared_between_payloads() {
+        let mut archive = TraceArchive::open_in_memory().expect("open");
+        let stored = |archive: &TraceArchive| -> i64 {
+            archive
+                .conn
+                .query_row(
+                    "SELECT (SELECT SUM(LENGTH(payload)) FROM blobs)
+                          + (SELECT SUM(LENGTH(payload)) FROM chunks)",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("size")
+        };
+        let mut history = long_text(1, 2_000_000);
+        let first = archive.put_blob(&history).expect("first");
+        let codec: String = archive
+            .conn
+            .query_row("SELECT codec FROM blobs", [], |r| r.get(0))
+            .expect("codec");
+        assert_eq!(codec, "grouped");
+        assert_eq!(
+            archive.get_blob(&first).expect("read").as_deref(),
+            Some(&history[..])
+        );
+        let before = stored(&archive);
+        let message = long_text(2, 1_000);
+        history.extend_from_slice(&message);
+        let second = archive.put_blob(&history).expect("second");
+        assert_eq!(archive.get_blob(&second).expect("read"), Some(history));
+        let added = stored(&archive) - before;
+        // The last chunk again with the message, the last group, and the list of about 40 groups; the
+        // manifest alone would be over 15 KB.
+        assert!(added < 14_000, "{added} bytes for a 1,000-byte message");
+        archive.verify_integrity().expect("verifies");
+    }
+
+    #[test]
+    fn verify_detects_damage_anywhere_in_a_grouped_payload() {
+        let mut archive = TraceArchive::open_in_memory().expect("open");
+        let digest = archive.put_blob(&long_text(3, 400_000)).expect("put");
+        let group: String = archive
+            .conn
+            .query_row(
+                "SELECT sha256 FROM chunks WHERE codec = 'none' ORDER BY raw_size LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("group");
+        for (table, key) in [("blobs", &digest), ("chunks", &group)] {
+            let select = format!("SELECT payload FROM {table} WHERE sha256 = ?1");
+            let update = format!("UPDATE {table} SET payload = ?1 WHERE sha256 = ?2");
+            let clean: Vec<u8> = archive
+                .conn
+                .query_row(&select, params![key], |r| r.get(0))
+                .expect("payload");
+            for at in (0..clean.len()).step_by(41).chain([clean.len() - 1]) {
+                let mut bent = clean.clone();
+                bent[at] ^= 1;
+                archive
+                    .conn
+                    .execute(&update, params![bent, key])
+                    .expect("damage");
+                let err = archive.verify_integrity().expect_err(table);
+                assert!(err.is_integrity_failure(), "{table} byte {at}: {err}");
+            }
+            let shorter = &clean[..clean.len() - 32];
+            archive
+                .conn
+                .execute(&update, params![shorter, key])
+                .expect("cut");
+            assert!(archive.verify_integrity().is_err(), "{table} cut short");
+            archive
+                .conn
+                .execute(&update, params![clean, key])
+                .expect("restore");
+            archive.verify_integrity().expect("restored");
+        }
+    }
+
+    #[test]
+    fn a_bundle_writes_each_payload_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.trace");
+        write_archive(&path, 4);
+        let mut archive = TraceArchive::open_existing(&path).expect("open");
+        for fork in 0..5 {
+            archive
+                .fork_run("run", &format!("fork-{fork}"), 4, 1)
+                .expect("fork");
+        }
+        let bundle: Value =
+            serde_json::from_slice(&archive.export_bundle().expect("export")).expect("JSON");
+        assert_eq!(bundle["version"], BUNDLE_VERSION);
+        let payloads = bundle["payloads"].as_object().expect("payloads");
+        assert_eq!(payloads.len(), 5, "4 requests and the response they share");
+        let whole = archive.export_runs().expect("runs");
+        for (run, whole) in bundle["runs"].as_array().expect("runs").iter().zip(&whole) {
+            assert_eq!(run["runId"], whole.run_id.as_str());
+            for (step, whole) in run["steps"]
+                .as_array()
+                .expect("steps")
+                .iter()
+                .zip(&whole.steps)
+            {
+                let payload = |field: &str| &payloads[step[field].as_str().expect("digest")];
+                assert_eq!(payload("requestHash"), &whole.request);
+                assert_eq!(payload("responseHash"), &whole.response);
+            }
+        }
+    }
+
+    #[test]
+    fn looking_a_span_up_reads_only_calls_that_started_when_it_did() {
+        let archive = TraceArchive::open_in_memory().expect("open");
+        let plan: String = archive
+            .conn
+            .query_row(
+                &format!(
+                    "EXPLAIN QUERY PLAN SELECT {STEP_COLUMNS}, rowid FROM steps
+                     WHERE run_id = 'r' AND kind = 'llm_completion' AND started_at_ms BETWEEN 1 AND 2
+                       AND replayed_from_cassette = 0"
+                ),
+                [],
+                |r| r.get(3),
+            )
+            .expect("plan");
+        assert!(
+            plan.contains(
+                "idx_steps_live_start (run_id=? AND kind=? AND started_at_ms>? AND started_at_ms<?)"
+            ),
+            "{plan}"
+        );
+    }
+
     #[test]
     fn opening_upgrades_v1_archives_and_refuses_newer_ones() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2755,7 +3070,7 @@ mod tests {
         let mut archive = TraceArchive::open_in_memory().expect("open");
         for (len, expected) in [
             (8 * 1024, "decoded 17 bytes but raw_size is 16"),
-            (64 * 1024, "chunks exceed raw_size 16"),
+            (64 * 1024, "chunks exceed 16 bytes"),
         ] {
             let digest = archive.put_blob(&vec![b'a'; len]).expect("put");
             archive
@@ -3028,14 +3343,14 @@ mod tests {
         );
         let missing = archive.fork_run_with_step("gone", "fork", "", &live);
         assert!(matches!(missing, Err(TraceFormatError::MissingRun(_))));
-        assert!(archive.export_run("fork").expect("export").is_none());
+        assert!(archive.outline_run("fork").expect("read").is_none());
 
         let stored = archive
             .fork_run_with_step("r", "fork", &recorded[1].cassette_key, &live)
             .expect("fork");
         assert_eq!(archive.get_step("fork", 1).expect("step"), Some(stored));
         assert_eq!(archive.get_step("fork", 2).expect("step"), None);
-        let fork = archive.export_run("fork").expect("export").expect("fork");
+        let fork = archive.export_runs().expect("export").remove(1);
         assert_eq!(
             (
                 fork.parent_run_id.as_deref(),
@@ -3049,7 +3364,10 @@ mod tests {
         assert_eq!(fork.steps[0].cassette_key, recorded[0].cassette_key);
         assert!(!fork.steps[1].replayed_from_cassette);
         assert_eq!(fork.steps[1].request, json!({"n": "edited"}));
-        assert_eq!(archive.export_runs().expect("export")[1], fork);
+        assert_eq!(
+            archive.outline_runs().expect("runs")[1],
+            archive.outline_run("fork").expect("read").expect("fork")
+        );
         archive.verify_integrity().expect("verify");
     }
 

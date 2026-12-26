@@ -1,4 +1,4 @@
-import type { StepKind, TraceRun } from './types.js';
+import type { RunSummary, StepKind } from './types.js';
 
 export interface TimeValuePoint {
   readonly time: number;
@@ -12,9 +12,9 @@ export interface TraceChartSeries {
 }
 
 /**
- * Formats a `TraceRun` into strictly monotonic UTC-ms series directly consumable by `@lumen-ticks/core`.
+ * Formats a run into strictly monotonic UTC-ms series directly consumable by `@lumen-ticks/core`.
  */
-export function toLumenTicksSeries(run: TraceRun): TraceChartSeries {
+export function toLumenTicksSeries(run: RunSummary): TraceChartSeries {
   const latencySeries: TimeValuePoint[] = [];
   const cumulativeCostUsdSeries: TimeValuePoint[] = [];
   const tokenThroughputSeries: TimeValuePoint[] = [];
@@ -60,7 +60,7 @@ export interface TimelineClipDescriptor {
  * Adapter seam mapping agent & MCP spans onto multi-track clips for `@lumen-timeline/core` swimlanes:
  * MCP requests and other tool calls share the tool lane; model calls (completions, embeddings) the other.
  */
-export function toTimelineSwimlanes(run: TraceRun): readonly TimelineClipDescriptor[] {
+export function toTimelineSwimlanes(run: RunSummary): readonly TimelineClipDescriptor[] {
   const originMs = run.steps[0]?.startedAtMs ?? run.createdAtMs;
   return run.steps.map((step) => ({
     id: `${run.runId}:step:${step.stepIndex}`,

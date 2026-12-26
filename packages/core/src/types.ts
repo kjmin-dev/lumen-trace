@@ -40,6 +40,22 @@ export interface TraceRun {
   readonly steps: readonly TraceStep[];
 }
 
+/** What a step records besides its payloads: all that lists, charts and totals need. */
+export type StepSummary = Omit<TraceStep, 'request' | 'response'>;
+
+/** A step whose payloads are elsewhere, named by the SHA-256 digests the archive stores them under. */
+export interface StepOutline extends StepSummary {
+  readonly requestHash: string;
+  readonly responseHash: string;
+}
+
+export interface RunSummary<S extends StepSummary = StepSummary> extends Omit<TraceRun, 'steps'> {
+  readonly steps: readonly S[];
+}
+
+/** A run as `lumen-trace serve` lists it. */
+export type RunOutline = RunSummary<StepOutline>;
+
 export interface StepExecutionRequest {
   readonly kind: StepKind;
   readonly name: string;

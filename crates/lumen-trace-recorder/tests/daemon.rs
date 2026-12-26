@@ -245,6 +245,15 @@ impl Daemon {
         (status, body)
     }
 
+    /// A payload of a step the daemon lists, as the console fetches it.
+    fn payload(&self, step: &Value, field: &str) -> Value {
+        let digest = step[field].as_str().expect("digest");
+        let (status, _, payload) =
+            self.exchange("GET", &format!("/api/payloads/{digest}"), Some(TOKEN), "");
+        assert_eq!(status, 200);
+        payload
+    }
+
     fn run_ids(&self) -> Vec<String> {
         TraceArchive::open(&self.path)
             .expect("open")
@@ -276,7 +285,8 @@ fn nothing_is_served_without_the_token() {
     let fork = daemon.fork_body(2, "openai", &json!({}));
     for (method, path, body) in [
         ("GET", "/api/status", ""),
-        ("GET", "/api/bundle", ""),
+        ("GET", "/api/runs", ""),
+        ("GET", "/api/payloads/00", ""),
         ("GET", "/", ""),
         ("POST", "/api/forks", fork.as_str()),
     ] {
@@ -314,15 +324,28 @@ fn nothing_is_served_without_the_token() {
     );
     assert!(!answer.to_string().contains(KEY));
 
-    let (status, _, bundle) = daemon.exchange("GET", "/api/bundle", Some(TOKEN), "");
+    let (status, _, list) = daemon.exchange("GET", "/api/runs", Some(TOKEN), "");
     assert_eq!(status, 200);
+    assert_eq!(list["format"], "lumen-trace.runs");
+    let steps = list["runs"][0]["steps"].as_array().expect("steps");
+    assert_eq!(steps.len(), 3);
     assert_eq!(
-        (&bundle["format"], &bundle["version"]),
-        (&json!("lumen-trace.bundle"), &json!(1))
+        steps[2].get("request"),
+        None,
+        "payloads are asked for apart"
     );
+    let payload = format!(
+        "/api/payloads/{}",
+        steps[2]["requestHash"].as_str().expect("digest")
+    );
+    let (status, headers, request) = daemon.exchange("GET", &payload, Some(TOKEN), "");
+    assert_eq!(status, 200);
+    assert_eq!(header(&headers, "content-type"), Some("application/json"));
+    assert_eq!(request, recorded_steps()[2].request_json);
+    let (status, _, answer) = daemon.exchange("GET", "/api/payloads/00", Some(TOKEN), "");
     assert_eq!(
-        bundle["runs"][0]["steps"].as_array().expect("steps").len(),
-        3
+        (status, &answer["error"]["type"]),
+        (404, &json!("not_found"))
     );
 
     assert_eq!(
@@ -379,17 +402,18 @@ fn a_fork_replays_the_prefix_and_runs_the_edited_step_live() {
     for (copy, recorded) in steps.iter().zip(recorded_steps()).take(2) {
         assert_eq!(copy["replayedFromCassette"], true);
         assert_eq!(copy["costMicrodollars"], 0);
-        assert_eq!(copy["request"], recorded.request_json);
-        assert_eq!(copy["response"], recorded.response_json);
+        assert_eq!(daemon.payload(copy, "requestHash"), recorded.request_json);
+        assert_eq!(daemon.payload(copy, "responseHash"), recorded.response_json);
         assert_eq!(copy["startedAtMs"], steps[2]["startedAtMs"]);
     }
     let live = &steps[2];
     assert_eq!(live["replayedFromCassette"], false);
     assert_eq!(live["name"], CHAT);
-    assert_eq!(live["request"], request);
-    assert_eq!(live["response"]["status"], 200);
-    assert_eq!(live["response"]["route"], "openai");
-    assert_eq!(live["response"]["text"], "On it");
+    assert_eq!(daemon.payload(live, "requestHash"), request);
+    let response = daemon.payload(live, "responseHash");
+    assert_eq!(response["status"], 200);
+    assert_eq!(response["route"], "openai");
+    assert_eq!(response["text"], "On it");
     assert_eq!(live["inputTokens"], 1_000_000);
     assert!(live["ttftMs"].is_number());
     assert!(
@@ -399,7 +423,7 @@ fn a_fork_replays_the_prefix_and_runs_the_edited_step_live() {
 
     let (archive, _dir) = daemon.stop();
     let run_id = run["runId"].as_str().expect("id");
-    let stored = archive.export_run(run_id).expect("export").expect("fork");
+    let stored = archive.outline_run(run_id).expect("read").expect("fork");
     assert_eq!(serde_json::to_value(&stored).expect("json"), *run);
     archive.verify_integrity().expect("verify");
     let everything = serde_json::to_string(&archive.export_runs().expect("export")).expect("json");
@@ -415,8 +439,9 @@ fn a_provider_error_is_recorded_as_the_forks_answer() {
     assert_eq!(status, 201, "{answer}");
     let steps = answer["run"]["steps"].as_array().expect("steps");
     assert_eq!(steps.len(), 1);
-    assert_eq!(steps[0]["response"]["status"], 400);
-    assert_eq!(steps[0]["response"]["body"], refusal);
+    let response = daemon.payload(&steps[0], "responseHash");
+    assert_eq!(response["status"], 400);
+    assert_eq!(response["body"], refusal);
     assert_eq!(
         steps[0]["modelOrServer"], "m",
         "an edited model is the step's model"
@@ -431,7 +456,7 @@ fn an_answer_that_breaks_off_is_kept_with_its_error() {
     let daemon = Daemon::start(&[format!("openai=http://{upstream}")]);
     let (status, answer) = daemon.fork(&daemon.fork_body(0, "openai", &json!({"stream": true})));
     assert_eq!(status, 201, "{answer}");
-    let response = &answer["run"]["steps"][0]["response"];
+    let response = daemon.payload(&answer["run"]["steps"][0], "responseHash");
     assert_eq!(response["text"], "half");
     assert!(response["upstream_error"].is_string(), "{response}");
 }

@@ -15,18 +15,19 @@
 //! | Request | Answer |
 //! | --- | --- |
 //! | `GET /api/status` | the archive's name and the routes a fork can call |
-//! | `GET /api/bundle` | every run, as `lumen-trace export` writes them |
+//! | `GET /api/runs` | every run and its steps, naming their payloads by digest |
+//! | `GET /api/payloads/{sha256}` | one payload |
 //! | `POST /api/forks` ([`ForkRequest`]) | `201` with the new run |
 
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use lumen_trace_format::{
-    ExportedRun, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
+    RunOutline, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,14 +36,16 @@ use tokio::net::TcpListener;
 use crate::mcp::lock;
 use crate::pricing::PriceTable;
 use crate::proxy::{
-    CallRecord, Capture, Clients, Ending, ProxyBody, RequestBody, Route, default_routes,
-    is_event_stream, json_response, serve_connections, upstream_error,
+    CallRecord, Capture, Clients, Ending, ProxyBody, RequestBody, Route, bytes_response,
+    default_routes, is_event_stream, json_response, serve_connections, upstream_error,
 };
 use crate::recorder::now_ms;
 
-/// Identifies a console bundle; `parseTraceBundle` in `@lumen-trace/core` checks both fields.
-pub const BUNDLE_FORMAT: &str = "lumen-trace.bundle";
-pub const BUNDLE_VERSION: u32 = 1;
+/// Identifies the answer to `GET /api/runs`; `parseRunList` in `@lumen-trace/core` checks it.
+pub const RUN_LIST_FORMAT: &str = "lumen-trace.runs";
+
+/// Where payloads are served, each under its digest.
+const PAYLOADS: &str = "/api/payloads/";
 
 /// The Anthropic API version sent when `--header` names none; the archive does not record headers.
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -371,12 +374,31 @@ async fn respond(
                 "routes": state.config.routes.iter().map(LiveRoute::describe).collect::<Vec<_>>(),
             }),
         )),
-        (&Method::GET, "/api/bundle") => {
-            let runs = state.with_archive(|archive| archive.export_runs()).await?;
+        (&Method::GET, "/api/runs") => {
+            let runs = state.with_archive(|archive| archive.outline_runs()).await?;
             Ok(json_response(
                 StatusCode::OK,
-                &json!({"format": BUNDLE_FORMAT, "version": BUNDLE_VERSION, "runs": runs}),
+                &json!({"format": RUN_LIST_FORMAT, "runs": runs}),
             ))
+        }
+        (&Method::GET, payload) if payload.starts_with(PAYLOADS) => {
+            let digest = payload[PAYLOADS.len()..].to_owned();
+            let not_found = Failure::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("no payload `{digest}`"),
+            );
+            // The bytes are sent as stored and verified; there is nothing to parse them for.
+            let payload = state
+                .with_archive(move |archive| archive.get_blob(&digest))
+                .await?
+                .ok_or(not_found)?;
+            let mut response = bytes_response(StatusCode::OK, "application/json", payload.into());
+            response.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            Ok(response)
         }
         (&Method::POST, "/api/forks") => {
             let body = Limited::new(request.into_body(), state.config.max_request_bytes)
@@ -402,7 +424,7 @@ async fn respond(
             let run = state.fork(fork).await?;
             Ok(json_response(StatusCode::CREATED, &json!({ "run": run })))
         }
-        (_, "/api/status" | "/api/bundle" | "/api/forks") => Err(Failure::new(
+        (_, "/api/status" | "/api/runs" | "/api/forks") => Err(Failure::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "invalid_request",
             format!("`{path}` does not take {}", request.method()),
@@ -436,7 +458,7 @@ impl DaemonState {
 
     /// Makes the edited call and records the fork. Every check that can fail does so before the call, and
     /// a call no provider answers, or that the console abandons, leaves no fork behind.
-    async fn fork(&self, fork: ForkRequest) -> Result<ExportedRun, Failure> {
+    async fn fork(&self, fork: ForkRequest) -> Result<RunOutline, Failure> {
         let ForkRequest {
             parent_run_id,
             fork_step_index,
@@ -506,7 +528,7 @@ impl DaemonState {
             // As a recorder does: a browser opening the file itself reads only checkpointed pages.
             let _ = archive.checkpoint();
             archive
-                .export_run(&run_id)?
+                .outline_run(&run_id)?
                 .ok_or(TraceFormatError::MissingRun(run_id))
         })
         .await
@@ -527,7 +549,8 @@ impl DaemonState {
             ))
         })?;
         let body = Bytes::from(request.to_string());
-        let call = CallRecord::start(&Method::POST, &live.route.name, path, request);
+        let started = Instant::now();
+        let call = CallRecord::start(&live.route.name, path, request);
         let mut upstream = live
             .route
             .client(&self.clients)
@@ -561,8 +584,12 @@ impl DaemonState {
                 Err(err) => break Ending::UpstreamError(upstream_error(err)),
             }
         };
-        let (step, _) = capture.finish(status, ending, &self.config.prices);
-        Ok(step)
+        let duration = started.elapsed();
+        let recorded = capture
+            .finish(status, ending, duration, &self.config.prices)
+            .map_err(Failure::invalid)?
+            .ok_or_else(|| Failure::invalid("`request` must be a JSON object"))?;
+        Ok(recorded.step)
     }
 }
 

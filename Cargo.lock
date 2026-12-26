@@ -872,7 +872,6 @@ dependencies = [
  "lumen-trace-recorder",
  "reqwest",
  "rusqlite",
- "serde",
  "serde_json",
  "signal-hook",
  "tempfile",

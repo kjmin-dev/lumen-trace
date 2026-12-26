@@ -31,9 +31,10 @@ __all__ = [
 ]
 
 BUNDLE_FORMAT = "lumen-trace.bundle"
-BUNDLE_VERSION = 1
+#: Newest bundle layout this reader understands. Version 2 writes each distinct payload once.
+BUNDLE_VERSION = 2
 #: Newest archive schema version this reader understands.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 STEP_KINDS = frozenset(
     {
@@ -123,10 +124,11 @@ class TraceBundle:
         raise KeyError(run_id)
 
     def to_json(self) -> dict[str, Any]:
-        """The bundle ``lumen-trace export`` would write for the same archive."""
+        """The runs as a bundle with every payload written in its step (layout version 1), which
+        ``@lumen-trace/core`` and ``load_trace_bundle`` read as they do ``lumen-trace export``'s."""
         return {
             "format": BUNDLE_FORMAT,
-            "version": BUNDLE_VERSION,
+            "version": 1,
             "runs": [run.to_json() for run in self.runs],
         }
 
@@ -187,6 +189,22 @@ def _run(fields: dict[str, Any], where: str) -> TraceRun:
     )
 
 
+def _with_payloads(
+    run: dict[str, Any], payloads: dict[str, JsonValue], where: str
+) -> dict[str, Any]:
+    """``run`` with the payloads its steps name by digest written in them."""
+    steps = []
+    for i, step in enumerate(run.get("steps") or ()):
+        resolved = dict(step)
+        for field_name in ("request", "response"):
+            digest = _text(step.get(f"{field_name}Hash"), f"{where}.steps[{i}].{field_name}Hash")
+            if digest not in payloads:
+                raise TraceArchiveError(f"{where}.steps[{i}]: no payload `{digest}`")
+            resolved[field_name] = payloads[digest]
+        steps.append(resolved)
+    return {**run, "steps": steps}
+
+
 def load_trace_bundle(source: str | Path | dict[str, Any]) -> TraceBundle:
     """Reads a bundle ``lumen-trace export`` wrote: a path to the JSON file, or the parsed JSON."""
     bundle = (
@@ -194,11 +212,16 @@ def load_trace_bundle(source: str | Path | dict[str, Any]) -> TraceBundle:
     )
     if bundle.get("format") != BUNDLE_FORMAT:
         raise TraceArchiveError(f"$.format: not a {BUNDLE_FORMAT} file")
-    if bundle.get("version") != BUNDLE_VERSION:
+    if bundle.get("version") not in (1, BUNDLE_VERSION):
         raise TraceArchiveError(f"$.version: unsupported bundle version {bundle.get('version')!r}")
     runs = bundle.get("runs")
     if not isinstance(runs, list):
         raise TraceArchiveError("$.runs is not a list")
+    if bundle.get("version") != 1:
+        payloads = bundle.get("payloads")
+        if not isinstance(payloads, dict):
+            raise TraceArchiveError("$.payloads is not an object")
+        runs = [_with_payloads(run, payloads, f"$.runs[{i}]") for i, run in enumerate(runs)]
     return TraceBundle(tuple(_run(run, f"$.runs[{i}]") for i, run in enumerate(runs)))
 
 
@@ -224,15 +247,10 @@ class _Payloads:
             if not inflater.eof or inflater.unused_data:
                 raise TraceArchiveError(f"blob `{digest}` is corrupt: invalid deflate stream")
         elif codec == "chunked" and chunked_allowed:
-            if len(stored) % _DIGEST_BYTES:
-                raise TraceArchiveError(
-                    f"blob `{digest}` is corrupt: chunk manifest of {len(stored)} bytes "
-                    "is not a list of SHA-256 digests"
-                )
-            decoded = b"".join(
-                self._chunk(stored[at : at + _DIGEST_BYTES].hex())
-                for at in range(0, len(stored), _DIGEST_BYTES)
-            )
+            decoded = self._joined(digest, stored)
+        elif codec == "grouped" and chunked_allowed:
+            # The manifest is itself cut into chunks.
+            decoded = self._joined(digest, self._joined(digest, stored))
         else:
             raise TraceArchiveError(f"blob `{digest}` is corrupt: unsupported codec `{codec}`")
         if len(decoded) != raw_size:
@@ -243,6 +261,18 @@ class _Payloads:
         if actual != digest:
             raise TraceArchiveError(f"blob integrity mismatch for `{digest}` (computed `{actual}`)")
         return decoded
+
+    def _joined(self, digest: str, manifest: bytes) -> bytes:
+        """The chunks ``manifest`` lists, in order."""
+        if len(manifest) % _DIGEST_BYTES:
+            raise TraceArchiveError(
+                f"blob `{digest}` is corrupt: chunk manifest of {len(manifest)} bytes "
+                "is not a list of SHA-256 digests"
+            )
+        return b"".join(
+            self._chunk(manifest[at : at + _DIGEST_BYTES].hex())
+            for at in range(0, len(manifest), _DIGEST_BYTES)
+        )
 
     def _chunk(self, digest: str) -> bytes:
         if digest not in self._chunks:

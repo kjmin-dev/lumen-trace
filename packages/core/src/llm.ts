@@ -1,4 +1,4 @@
-import type { JsonValue, TraceStep } from './types.js';
+import type { JsonValue, StepSummary } from './types.js';
 
 export type JsonPath = readonly (string | number)[];
 type JsonObject = { readonly [key: string]: JsonValue };
@@ -271,7 +271,7 @@ export function readModelAnswer(response: JsonValue): ModelAnswer {
  * The API path of a step that can be run again live: a model call `lumen-trace proxy` recorded, which it
  * names `POST /v1/messages`. `null` for MCP and tool steps, and for calls known only from their spans.
  */
-export function liveCallPath(step: TraceStep): string | null {
+export function liveCallPath(step: StepSummary): string | null {
   if (step.kind !== 'llm_completion' && step.kind !== 'embedding') return null;
   return /^POST (\/\S*)$/.exec(step.name)?.[1] ?? null;
 }

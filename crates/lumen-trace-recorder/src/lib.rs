@@ -13,5 +13,6 @@ pub mod proxy;
 pub mod recorder;
 
 pub use recorder::{
-    RecordObserver, RecordOutcome, Recorder, RecorderHandle, RecorderReport, SameCall, now_ms,
+    Prepared, RecordObserver, RecordOutcome, Recorder, RecorderHandle, RecorderReport, SameCall,
+    now_ms,
 };

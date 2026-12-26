@@ -54,6 +54,11 @@ function single(db: Database, sql: string): Uint8Array {
   return value;
 }
 
+async function sha256(bytes: Uint8Array): Promise<{ hash: Uint8Array; name: string }> {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes.slice()));
+  return { hash, name: [...hash].map((b) => b.toString(16).padStart(2, '0')).join('') };
+}
+
 async function rejection(db: Database): Promise<string> {
   try {
     await readTraceArchive(rows(db), webCodecs);
@@ -86,6 +91,32 @@ describe('readTraceArchive', () => {
     const copy = walFreeCopy(file);
     expect([copy[18], copy[19]]).toEqual([1, 1]);
     expect([file[18], file[19]]).toEqual([2, 2]);
+  });
+
+  it('joins the groups of digests a very long payload is listed in', async () => {
+    const db = open();
+    const lists = rows(db).rows("SELECT sha256, payload FROM blobs WHERE codec = 'chunked'");
+    expect(lists.length).toBeGreaterThan(0);
+    const before = await readTraceArchive(rows(db), webCodecs);
+    for (const [name, manifest] of lists) {
+      if (!(manifest instanceof Uint8Array)) throw new Error('no manifest');
+      const groups = [manifest.subarray(0, 64), manifest.subarray(64)];
+      const list = new Uint8Array(groups.length * 32);
+      // oxlint-disable-next-line no-await-in-loop -- a fixture has one such payload
+      const digests = await Promise.all(groups.map(sha256));
+      digests.forEach(({ hash, name: key }, at) => {
+        const group = groups[at] ?? new Uint8Array();
+        db.run("INSERT INTO chunks VALUES (?, 'none', ?, ?)", [key, group.length, group]);
+        list.set(hash, at * 32);
+      });
+      db.run("UPDATE blobs SET codec = 'grouped', payload = ? WHERE sha256 = ?", [
+        list,
+        name as string,
+      ]);
+    }
+    expect(await readTraceArchive(rows(db), webCodecs)).toEqual(before);
+    db.run("UPDATE chunks SET payload = zeroblob(raw_size) WHERE codec = 'none'");
+    expect(await rejection(db)).toMatch(/integrity mismatch|corrupt/);
   });
 
   it.each([
@@ -136,10 +167,8 @@ describe('readTraceArchive', () => {
 
   it('refuses archives from a newer schema and files that are not archives', async () => {
     const db = open();
-    db.run("UPDATE meta SET value = '3' WHERE key = 'schema_version'");
-    expect(await rejection(db)).toMatch(
-      /schema version 3 is newer than this reader supports \(2\)/,
-    );
+    db.run("UPDATE meta SET value = '99' WHERE key = 'schema_version'");
+    expect(await rejection(db)).toMatch(/schema version 99 is newer than this reader supports/);
     const empty = new SQL.Database();
     empty.run('CREATE TABLE meta (key TEXT, value TEXT)');
     expect(await rejection(empty)).toMatch(/not a \.trace archive/);
