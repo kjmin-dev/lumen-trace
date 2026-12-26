@@ -1,6 +1,15 @@
-import { toLumenTicksSeries, type TraceRun, type TraceStep } from '@lumen-trace/core';
-import { type DragEvent, lazy, Suspense, useMemo, useState } from 'react';
-import { DEMO_BUNDLE, type LoadedBundle, loadBundleFile } from './bundle-source.js';
+import {
+  compareFork,
+  liveCallPath,
+  toLumenTicksSeries,
+  type TraceRun,
+  type TraceStep,
+} from '@lumen-trace/core';
+import { type DragEvent, lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { DEMO_BUNDLE, type LoadedBundle, loadBundleFile, loadFromDaemon } from './bundle-source.js';
+import { DaemonClient, forgetDaemonLink, takeDaemonLink } from './daemon.js';
+import { ForkDiff } from './ForkDiff.js';
+import { ForkEditor } from './ForkEditor.js';
 
 const LatencyChart = lazy(() => import('./LatencyChart.js'));
 
@@ -16,6 +25,39 @@ export function App() {
   const [runId, setRunId] = useState<string | null>(null);
   const [forkStep, setForkStep] = useState<number>(0);
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
+  const [editedIndex, setEditedIndex] = useState<number | null>(null);
+
+  // Opened from the link `lumen-trace serve` prints, or reloaded since; pasting a new link into the same
+  // tab changes only the fragment.
+  useEffect(() => {
+    let loading = new AbortController();
+    async function connect() {
+      const link = takeDaemonLink();
+      if (!link) return;
+      loading.abort();
+      loading = new AbortController();
+      const { signal } = loading;
+      try {
+        const loaded = await loadFromDaemon(new DaemonClient(link), signal);
+        if (signal.aborted) return;
+        setSource(loaded);
+        setLoadError(null);
+        setRunId(null);
+        setEditedIndex(null);
+      } catch (error) {
+        if (signal.aborted) return;
+        forgetDaemonLink();
+        setLoadError(error instanceof Error ? error.message : String(error));
+      }
+    }
+    const onHashChange = () => void connect();
+    void connect();
+    window.addEventListener('hashchange', onHashChange);
+    return () => {
+      loading.abort();
+      window.removeEventListener('hashchange', onHashChange);
+    };
+  }, []);
 
   const runs = source.bundle.runs;
   const run: TraceRun | undefined = runs.find((r) => r.runId === runId) ?? runs[0];
@@ -45,6 +87,28 @@ export function App() {
     setRunId(next?.runId ?? null);
     setForkStep(0);
     setSelectedIndex(0);
+    setEditedIndex(null);
+  }
+
+  /** Reads the daemon's archive again, for steps recorded since. */
+  async function reload(client: DaemonClient) {
+    try {
+      setSource(await loadFromDaemon(client));
+      setLoadError(null);
+      // A recorder that stopped has renumbered its run, so an edit may no longer be of the same step.
+      setEditedIndex(null);
+    } catch (error) {
+      setLoadError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  function showFork(fork: TraceRun) {
+    setSource((current) => ({
+      ...current,
+      bundle: { ...current.bundle, runs: [...current.bundle.runs, fork] },
+    }));
+    selectRun(fork);
+    setSelectedIndex(fork.forkStepIndex ?? 0);
   }
 
   async function openFile(file: File | undefined) {
@@ -65,6 +129,9 @@ export function App() {
   }
 
   const activeStep: TraceStep | undefined = projectedRun?.steps[selectedIndex];
+  const { daemon } = source;
+  const editedStep = editedIndex === null ? undefined : run?.steps[editedIndex];
+  const comparison = useMemo(() => (run ? compareFork(runs, run) : null), [runs, run]);
   const savedMicros = (run?.steps ?? [])
     .filter((s) => s.stepIndex < forkStep)
     .reduce((acc, s) => acc + s.costMicrodollars, 0);
@@ -87,6 +154,15 @@ export function App() {
           <p className="font-mono text-xs text-zinc-500">source: {source.label}</p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
+          {daemon ? (
+            <button
+              type="button"
+              className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200 hover:border-emerald-500/60"
+              onClick={() => void reload(daemon.client)}
+            >
+              Reload
+            </button>
+          ) : null}
           <label className="cursor-pointer rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200 hover:border-emerald-500/60">
             Open .trace or bundle…
             <input
@@ -141,6 +217,20 @@ export function App() {
         </span>
       </div>
 
+      {daemon && run && editedStep ? (
+        <ForkEditor
+          key={`${run.runId}:${editedStep.stepIndex}`}
+          client={daemon.client}
+          routes={daemon.status.routes}
+          run={run}
+          step={editedStep}
+          onForked={showFork}
+          onClose={() => setEditedIndex(null)}
+        />
+      ) : null}
+
+      {comparison ? <ForkDiff comparison={comparison} /> : null}
+
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
         <div className="mb-2 flex items-center justify-between">
           <h2 className="text-sm font-medium text-zinc-300">
@@ -188,9 +278,29 @@ export function App() {
         </section>
 
         <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-          <h2 className="mb-2 text-sm font-medium text-zinc-300">
-            Canonical Request / Response Payload
-          </h2>
+          <div className="mb-2 flex items-center justify-between gap-3">
+            <h2 className="text-sm font-medium text-zinc-300">
+              Canonical Request / Response Payload
+            </h2>
+            {activeStep && liveCallPath(activeStep) !== null ? (
+              daemon ? (
+                <button
+                  type="button"
+                  className="rounded-lg border border-emerald-500/60 px-3 py-1.5 text-xs text-emerald-300 hover:bg-emerald-950/40"
+                  onClick={() => {
+                    setForkStep(activeStep.stepIndex);
+                    setEditedIndex(activeStep.stepIndex);
+                  }}
+                >
+                  Edit and fork
+                </button>
+              ) : (
+                <span className="font-mono text-xs text-zinc-500">
+                  fork live with `lumen-trace serve`
+                </span>
+              )
+            ) : null}
+          </div>
           {activeStep ? (
             <pre className="max-h-80 overflow-auto rounded-lg bg-zinc-950 p-3 font-mono text-xs text-zinc-300">
               {JSON.stringify(
