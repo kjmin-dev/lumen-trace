@@ -12,7 +12,7 @@ use lumen_trace_format::{
     Redactor, RunMetadata, RunOutline, RunSummary, SpanLink, StepInput, StepKind, StoredStep,
     TraceArchive, TraceFormatError,
 };
-use lumen_trace_recorder::daemon::{self, DaemonConfig, LiveRoute};
+use lumen_trace_recorder::daemon::{self, Asset, DaemonConfig, LiveRoute};
 use lumen_trace_recorder::pricing::PriceTable;
 use lumen_trace_recorder::proxy::{self, ProxyConfig, Route, RouteKind};
 use lumen_trace_recorder::replay::{self, Cassette, ReplayObserver};
@@ -20,6 +20,9 @@ use lumen_trace_recorder::{RecordObserver, RecordOutcome, Recorder, mcp, now_ms}
 use serde_json::json;
 
 mod reading;
+
+/// The built console, if this binary was built with it; see `build.rs`.
+static CONSOLE: &[Asset] = include!(concat!(env!("OUT_DIR"), "/console.rs"));
 
 /// How long a recorder waits on exit for steps still being written.
 const WRITER_DRAIN: Duration = Duration::from_secs(10);
@@ -135,9 +138,10 @@ enum Command {
         /// A JSON price table, as for `proxy`.
         #[arg(long, env = "LUMEN_TRACE_PRICES", value_name = "FILE")]
         prices: Option<PathBuf>,
-        /// Where the console is served, for the printed link. Defaults to `pnpm dev:console`'s address.
-        #[arg(long, default_value = "http://localhost:5173/", value_name = "URL")]
-        console_url: String,
+        /// Where the console is served, for the printed link. Defaults to this daemon if the binary was built
+        /// with the console, as releases are, or else to `pnpm dev:console`'s address.
+        #[arg(long, value_name = "URL")]
+        console_url: Option<String>,
     },
     /// Answer an agent's model and MCP calls from a recorded run, without network or API keys: for tests and
     /// for changing an agent's code against fixed answers.
@@ -389,7 +393,13 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             console_url,
         } => {
             let routes = live_routes(routes, &key_variables, headers)?;
-            run_serve(&archive, listen, routes, prices.as_deref(), &console_url)
+            run_serve(
+                &archive,
+                listen,
+                routes,
+                prices.as_deref(),
+                console_url.as_deref(),
+            )
         }
         command => {
             run_archive_command(command)?;
@@ -638,18 +648,28 @@ fn live_routes(
     Ok(live)
 }
 
+/// Where the console is: at `given`, or here, or where the development server puts it.
+fn console_link(given: Option<&str>, base: &str) -> String {
+    match given {
+        Some(url) => url.split('#').next().unwrap_or_default().to_owned(),
+        None if CONSOLE.is_empty() => "http://localhost:5173/".to_owned(),
+        None => format!("{base}/"),
+    }
+}
+
 fn run_serve(
     archive: &Path,
     listen: SocketAddr,
     routes: Vec<LiveRoute>,
     price_file: Option<&Path>,
-    console_url: &str,
+    console_url: Option<&str>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let store = TraceArchive::open_existing(archive)?;
     let token = daemon::new_token()?;
     let name = archive.file_name().unwrap_or(archive.as_os_str());
     let config = DaemonConfig {
         prices: std::sync::Arc::new(price_table(price_file)?),
+        console: CONSOLE,
         ..DaemonConfig::new(name.to_string_lossy().into_owned(), routes, token)
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -676,7 +696,7 @@ fn run_serve(
         }
         eprintln!(
             "open the console with this link; it carries the daemon's access token:\n  {}#daemon={base}&token={}",
-            console_url.split('#').next().unwrap_or_default(),
+            console_link(console_url, &base),
             config.token
         );
         let (stop, stop_now) = shutdown_signals();

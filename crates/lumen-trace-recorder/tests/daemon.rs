@@ -2,7 +2,7 @@
 //! that a fork which fails or is abandoned writes nothing.
 
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lumen_trace_format::{RunMetadata, SpanLink, StepInput, StepKind, TraceArchive};
-use lumen_trace_recorder::daemon::{self, DaemonConfig, LiveRoute};
+use lumen_trace_recorder::daemon::{self, Asset, DaemonConfig, LiveRoute};
 use lumen_trace_recorder::proxy::Route;
 use serde_json::{Value, json};
 
@@ -131,6 +131,19 @@ fn recorded_steps() -> [StepInput; 3] {
     ]
 }
 
+const CONSOLE: &[Asset] = &[
+    Asset {
+        path: "assets/app.js",
+        content_type: "text/javascript",
+        bytes: b"console.log(1)",
+    },
+    Asset {
+        path: "index.html",
+        content_type: "text/html",
+        bytes: b"<!doctype html>",
+    },
+];
+
 struct Daemon {
     addr: SocketAddr,
     path: PathBuf,
@@ -144,6 +157,10 @@ struct Daemon {
 impl Daemon {
     /// Serves an archive holding [`recorded_steps`] as run `run`, with one route per `NAME=URL`.
     fn start(routes: &[String]) -> Self {
+        Self::start_with(routes, &[])
+    }
+
+    fn start_with(routes: &[String], console: &'static [Asset]) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("session.trace");
         let mut archive = TraceArchive::open(&path).expect("archive");
@@ -179,7 +196,10 @@ impl Daemon {
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
-        let config = DaemonConfig::new("session.trace".to_owned(), routes, TOKEN.to_owned());
+        let config = DaemonConfig {
+            console,
+            ..DaemonConfig::new("session.trace".to_owned(), routes, TOKEN.to_owned())
+        };
         runtime.spawn(daemon::serve(listener, archive, config, async {
             let _ = stop.await;
         }));
@@ -583,4 +603,42 @@ fn abandoning_a_fork_stops_the_provider_and_writes_nothing() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the provider saw the connection close");
     assert_eq!(daemon.run_ids(), ["run"]);
+}
+
+/// The console holds no data, so its files need no token; everything under `/api/` does.
+#[test]
+fn the_console_is_served_with_a_policy_that_runs_only_its_own_scripts() {
+    let daemon = Daemon::start_with(&[], CONSOLE);
+    let raw = |request: &str| -> String {
+        let mut stream = TcpStream::connect(daemon.addr).expect("connect");
+        let request = format!("{request} HTTP/1.1\r\nhost: daemon\r\nconnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).expect("send");
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).expect("answer");
+        answer
+    };
+    let index = raw("GET /?x=1");
+    assert!(index.starts_with("HTTP/1.1 200"), "{index}");
+    assert!(index.ends_with("<!doctype html>"), "{index}");
+    assert!(index.contains("content-security-policy: default-src 'none'; script-src 'self'"));
+    assert!(index.contains("x-content-type-options: nosniff"));
+    let script = raw("GET /assets/app.js");
+    assert!(script.contains("content-type: text/javascript"), "{script}");
+    let head = raw("HEAD /");
+    assert!(
+        head.contains("content-length: 15") && head.ends_with("\r\n\r\n"),
+        "{head}"
+    );
+    for (request, status) in [
+        ("GET /api/runs", 401),
+        ("GET /assets/../index.html", 401),
+        ("GET /missing", 401),
+        ("POST /", 401),
+    ] {
+        let answer = raw(request);
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{request}: {answer}"
+        );
+    }
 }

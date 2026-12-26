@@ -80,6 +80,15 @@ run = [
   "pnpm --filter @lumen-trace/e2e run test",
 ]
 
+[tasks.build]
+description = "Build the release binary with the console in it: target/release/lumen-trace"
+depends = ["install"]
+run = [
+  "pnpm --filter @lumen-trace/core run build",
+  "pnpm --filter @lumen-trace/console run build",
+  "LUMEN_TRACE_CONSOLE_DIST=\"$PWD/apps/console/dist\" cargo build --release --locked -p lumen-trace",
+]
+
 [tasks.gates]
 description = "Run the timing and size gates in docs/design.md (release build; targets are for Apple M-series)"
 depends = ["install"]

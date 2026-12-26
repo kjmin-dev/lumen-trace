@@ -173,6 +173,8 @@ impl LiveRoute {
 }
 
 pub struct DaemonConfig {
+    /// The console's files, served at `/`. Empty if this build has none.
+    pub console: &'static [Asset],
     /// The archive's file name, shown in the console.
     pub archive_name: String,
     pub routes: Vec<LiveRoute>,
@@ -188,9 +190,19 @@ pub struct DaemonConfig {
     pub drain_timeout: Duration,
 }
 
+/// A file of the built console.
+#[derive(Debug, Clone, Copy)]
+pub struct Asset {
+    /// Its path below the root, such as `assets/index.js`.
+    pub path: &'static str,
+    pub content_type: &'static str,
+    pub bytes: &'static [u8],
+}
+
 impl DaemonConfig {
     pub fn new(archive_name: String, routes: Vec<LiveRoute>, token: String) -> Self {
         Self {
+            console: &[],
             archive_name,
             routes,
             prices: Arc::new(PriceTable::builtin()),
@@ -309,7 +321,52 @@ pub async fn serve(
     Ok(())
 }
 
+/// What the console may load and connect to. Archives hold text from anywhere, so none of it may run or be
+/// sent on, even if a flaw in the console let it into the page: only the console's own scripts run, and only
+/// daemons on this machine are reachable.
+const CONSOLE_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
+     style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; worker-src 'self' blob:; \
+     connect-src 'self' http://127.0.0.1:* http://localhost:*; \
+     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// A file of the console, which holds nothing of the archive and so needs no token.
+fn console_file(
+    state: &DaemonState,
+    request: &Request<RequestBody>,
+) -> Option<Response<ProxyBody>> {
+    let path = request.uri().path();
+    if path.starts_with("/api/") || !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return None;
+    }
+    let wanted = match &path[1..] {
+        "" => "index.html",
+        path => path,
+    };
+    let asset = state
+        .config
+        .console
+        .iter()
+        .find(|asset| asset.path == wanted)?;
+    let body = Bytes::from_static(asset.bytes);
+    let mut response = bytes_response(StatusCode::OK, asset.content_type, body);
+    for (name, value) in [
+        (header::CONTENT_SECURITY_POLICY, CONSOLE_POLICY),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        // The same port may serve another version next time.
+        (header::CACHE_CONTROL, "no-cache"),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    Some(response)
+}
+
 async fn handle(state: Arc<DaemonState>, request: Request<RequestBody>) -> Response<ProxyBody> {
+    if let Some(file) = console_file(&state, &request) {
+        return file;
+    }
     let mut response = if request.method() == Method::OPTIONS {
         preflight()
     } else {

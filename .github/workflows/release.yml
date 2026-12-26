@@ -1,0 +1,83 @@
+name: Release
+
+# Builds the binaries, with the console in them, for every platform. Pushing a tag `v*` also publishes them as a
+# GitHub release; a pull request that touches the build only checks that it works.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - crates/lumen-trace-cli/build.rs
+      - crates/lumen-trace-cli/Cargo.toml
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MISE_AUTO_INSTALL: 'false'
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag is the version
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust node pnpm
+      - uses: Swatinem/rust-cache@v2
+      - run: mise run build
+      - name: Try the binary
+        run: |
+          target/release/lumen-trace demo demo.trace
+          target/release/lumen-trace verify demo.trace
+          target/release/lumen-trace serve demo.trace --listen 127.0.0.1:8788 2>serve.log &
+          for _ in $(seq 50); do curl -sf http://127.0.0.1:8788/ -o index.html && break; sleep 0.1; done
+          kill %1
+          grep -q '<div id="root">' index.html
+      - name: Pack
+        run: |
+          name="lumen-trace-${{ matrix.target }}"
+          mkdir "$name"
+          cp target/release/lumen-trace README.md LICENSE "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lumen-trace-${{ matrix.target }}
+          path: lumen-trace-*.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" lumen-trace-*.tar.gz* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
