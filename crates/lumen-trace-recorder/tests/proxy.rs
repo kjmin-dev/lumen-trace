@@ -709,7 +709,17 @@ fn stopping_ends_the_streams_mcp_clients_listen_on() {
     client
         .write_all(b"GET /mc HTTP/1.1\r\nhost: proxy\r\naccept: text/event-stream\r\n\r\n")
         .expect("request");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
     let (mut upstream, _) = server.accept().expect("forwarded");
+    // An answer that comes before the request makes the proxy give the connection up and open another.
+    let mut request = BufReader::new(upstream.try_clone().expect("clone"));
+    let mut line = String::new();
+    while line != "\r\n" {
+        line.clear();
+        assert_ne!(request.read_line(&mut line).expect("request"), 0);
+    }
     upstream
         .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n: hello\n\n")
         .expect("head");
@@ -723,9 +733,6 @@ fn stopping_ends_the_streams_mcp_clients_listen_on() {
     let asked = Instant::now();
     let mut harness = harness;
     let _ = harness.shutdown.take().expect("running").send(());
-    client
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
     client
         .read_to_end(&mut seen)
         .expect("the proxy ends the stream");
