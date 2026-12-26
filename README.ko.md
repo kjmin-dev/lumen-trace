@@ -17,7 +17,7 @@ Lumen Trace는 LLM 스트리밍 엔드포인트(OpenAI, Anthropic, Gemini, OpenR
 | `crates/lumen-trace-format`   | Rust 1.100, SQLite WAL, SHA-256, Deflate           | `.trace` 단일 파일 포맷, 중복 제거 압축 블롭 보트, 정규화 카세트 해시, 분기 계보 관리                                                      |
 | `crates/lumen-trace-proxy`    | Rust 1.100                                         | 임의 청크 경계에 안전한 SSE 이벤트 파서(토큰 타이밍·사용량) 및 양방향 MCP JSON-RPC 2.0 상관관계 분석기                                     |
 | `crates/lumen-trace-recorder` | Rust 1.100, Tokio, hyper, reqwest (rustls), prost  | 실시간 기록: HTTP/SSE·MCP 패스스루 프록시, OTLP 스팬 수신기, stdio MCP 릴레이, 실시간 분기 데몬, 정가 기반 비용 계산, 아카이브 기록 스레드 |
-| `crates/lumen-trace-cli`      | Rust 1.100, Clap                                   | `lumen-trace` 단일 바이너리 (`proxy`, `mcp`, `serve`, `demo`, `inspect`, `verify`, `fork`, `export`)                                       |
+| `crates/lumen-trace-cli`      | Rust 1.100, Clap                                   | `lumen-trace` 단일 바이너리 (`proxy`, `mcp`, `serve`, `replay`, `demo`, `inspect`, `verify`, `fork`, `export`, `import`)                   |
 | `crates/lumen-trace-gates`    | Rust 1.100                                         | 설계 문서의 측정 게이트를 재현하는 워크로드와 실행기                                                                                       |
 | `packages/core`               | TypeScript 7.1 (`tsrs`)                            | `@lumen-trace/core` 결정론적 `ForkSession` 리플레이 엔진, `.trace` 리더 및 `@lumen-ticks/core`·`@lumen-timeline/core` 어댑터               |
 | `apps/console`                | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 스텝 워터폴, 페이로드 검증, 스텝 수정·분기 실행과 결과 비교를 제공하는 Flight Deck 웹 콘솔                                                 |
@@ -100,6 +100,19 @@ OPENAI_API_KEY=sk-... lumen-trace serve session.trace
 모델 호출 스텝을 고르고 **Edit and fork**를 누른 뒤 시스템 프롬프트, 도구, 요청을 고쳐 실행합니다. 앞 스텝은 카세트에서 재생하고 수정한 스텝만 공급자에게 보내며, 비용·토큰·지연 시간·도구 인자·응답 텍스트를 원본과 나란히 비교해 보여 줍니다. 분기는 아카이브에 별도 run으로 저장됩니다.
 
 키는 `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`(또는 `GOOGLE_API_KEY`)에서 읽어 해당 공급자에게만 보내고 기록하지 않습니다. `--route NAME=URL`로 업스트림을 추가하고, `--api-key-env NAME=VARIABLE`로 그 키의 환경 변수를 지정하며, `--header NAME=HEADER:VALUE`로 `anthropic-beta`처럼 기록에 남지 않는 헤더를 보낼 수 있습니다. 출력된 링크에는 접근 토큰이 들어 있으므로 데몬이 실행되는 동안 비밀번호처럼 다루세요.
+
+## 녹화본으로 에이전트 테스트하기
+
+`lumen-trace replay`는 프록시 자리에서 녹화된 run으로 응답합니다. 네트워크, API 키, 비용이 필요 없습니다.
+
+```sh
+lumen-trace replay session.trace --run-id run-1
+OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1 OPENAI_API_KEY=unused npm test
+```
+
+호출은 순서와 관계없이 내용으로 찾습니다. 녹화되지 않은 호출에는 404로 답하고, 녹화본과 어디서 달라졌는지(예: `messages[2].content`) 알려 줍니다. 그런 호출이 있었다면 `replay`는 종료 코드 1로 끝납니다. 에이전트가 직접 실행하는 도구는 다시 실행되고, MCP 서버는 프록시에서처럼 `/NAME`에서 응답합니다.
+
+TypeScript나 Python의 `ForkSession`으로 만든 fork는 번들 JSON으로 저장한 뒤 `lumen-trace import session.trace fork.json`으로 아카이브에 추가할 수 있습니다.
 
 ## 측정 게이트
 

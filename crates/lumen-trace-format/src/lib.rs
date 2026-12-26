@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 mod chunking;
+mod import;
 mod prefix;
 mod spans;
 
@@ -110,6 +111,8 @@ pub enum TraceFormatError {
     MissingArchive(PathBuf),
     #[error("{} is not a .trace archive", .0.display())]
     NotAnArchive(PathBuf),
+    #[error("not a bundle that can be imported: {0}")]
+    InvalidBundle(String),
     #[error("run `{0}` does not exist")]
     MissingRun(String),
     #[error("run `{run_id}` has {steps} steps, so it cannot be forked at step {fork_step_index}")]

@@ -288,3 +288,11 @@ export function parseTraceBundle(input: unknown): TraceBundle {
     runs: runs(root, step),
   };
 }
+
+/**
+ * The runs as a bundle's JSON text, which the console opens and `lumen-trace import` adds to an archive. It has
+ * the first layout, with payloads written in the steps.
+ */
+export function stringifyTraceBundle(input: readonly TraceRun[]): string {
+  return JSON.stringify({ format: TRACE_BUNDLE_FORMAT, version: 1, runs: input });
+}

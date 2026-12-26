@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  Cassette,
+  CassetteMissError,
   computeClientCassetteKey,
   ForkSession,
   parseTraceRun,
@@ -261,5 +263,43 @@ describe('ForkSession with parallel steps', () => {
     expect(retried.stepIndex).toBe(1);
     expect(indexes).toEqual([0, 1, 2, 1]);
     expect(session.toRun().steps.map((s) => s.name)).toEqual(['a', 'a', 'c']);
+  });
+});
+
+describe('Cassette', () => {
+  it('answers calls in any order, each recording once', () => {
+    const { steps } = makeFixtureRun();
+    const again = steps.map((step) => Object.assign({}, step, { response: 'the second time' }));
+    const cassette = new Cassette([...steps, ...again]);
+    expect(cassette.unplayed).toBe(6);
+    for (const step of steps.toReversed()) {
+      const reordered = Object.fromEntries(Object.entries(step.request as object).toReversed());
+      expect(cassette.play(step.kind, step.modelOrServer, reordered)).toBe(step);
+    }
+    for (const step of steps) {
+      const { response } = cassette.play(step.kind, step.modelOrServer, step.request);
+      expect(response).toBe('the second time');
+    }
+    expect(cassette.unplayed).toBe(0);
+    const [first] = steps;
+    if (!first) throw new Error('fixture has no steps');
+    expect(() => cassette.play(first.kind, first.modelOrServer, first.request)).toThrow(
+      CassetteMissError,
+    );
+  });
+
+  it('does not answer another model, kind or request', () => {
+    const run = makeFixtureRun();
+    const [first] = run.steps;
+    if (!first) throw new Error('fixture has no steps');
+    const cassette = Cassette.fromRun(run);
+    for (const [kind, target, request] of [
+      ['embedding', first.modelOrServer, first.request],
+      [first.kind, 'another-model', first.request],
+      [first.kind, first.modelOrServer, { messages: [], temp: 0 }],
+    ] as const) {
+      expect(() => cassette.play(kind, target, request)).toThrow(CassetteMissError);
+    }
+    expect(cassette.unplayed).toBe(run.steps.length);
   });
 });

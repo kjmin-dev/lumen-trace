@@ -107,6 +107,7 @@ describe('an agent built on the real SDKs', () => {
   let steps: readonly TraceStep[];
   /** `steps` without the agent's turn, which begins first. */
   let calls: readonly TraceStep[];
+  let requestsWhileRecording = 0;
   /** What each client got back, asserted below: the proxy and the relay must pass every answer through. */
   const answers: Record<string, unknown> = {};
 
@@ -331,6 +332,7 @@ describe('an agent built on the real SDKs', () => {
     proxy.child.kill('SIGTERM');
     answers.proxyExit = await proxy.exited;
     bundle = await readArchive(archive);
+    requestsWhileRecording = provider.requests.length;
     const [run] = bundle.runs;
     steps = run?.steps ?? [];
     calls = steps.slice(1);
@@ -382,6 +384,76 @@ describe('an agent built on the real SDKs', () => {
     const starts = steps.map((s) => s.startedAtMs);
     expect(starts).toEqual(starts.toSorted((a, b) => a - b));
     expect(proxy.log.join('\n')).toMatch(/\(3 spans already recorded by the proxy or a relay\)/);
+  });
+
+  it('answers the same SDK calls from the recording, in another order and without a provider', async () => {
+    const replay = await startLumenTrace([
+      'replay',
+      join(dir, 'session.trace'),
+      '--listen',
+      '127.0.0.1:0',
+    ]);
+    const apiKey = 'not-a-key';
+    // Another version of the client than the one recorded: its handshake is answered all the same.
+    const weather = new Client({ name: 'sdk-e2e', version: '2.0.0' });
+    await weather.connect(new StreamableHTTPClientTransport(new URL(`${replay.base}/weather`)));
+    const forecast = await weather.callTool({ name: 'forecast', arguments: { city: 'Seoul' } });
+    expect(forecast.content).toEqual(answers.forecast);
+    await weather.close();
+
+    const anthropic = new Anthropic({ apiKey, baseURL: `${replay.base}/anthropic` });
+    const message = await anthropic.messages
+      .stream({
+        model: 'claude-haiku-4-5',
+        max_tokens: 64,
+        messages: [{ role: 'user', content: 'Ready?' }],
+      })
+      .finalMessage();
+    expect(message.content[0]).toMatchObject({ type: 'text', text: answers.anthropic });
+
+    const gemini = new GoogleGenAI({ apiKey, httpOptions: { baseUrl: `${replay.base}/gemini` } });
+    let geminiText = '';
+    for await (const chunk of await gemini.models.generateContentStream({
+      model: 'gemini-3-flash-preview',
+      contents: 'Summarize the incident',
+    })) {
+      geminiText += chunk.text ?? '';
+    }
+    expect(geminiText).toBe(answers.gemini);
+
+    const openai = new OpenAI({ apiKey, baseURL: `${replay.base}/openai/v1` });
+    const patched = await openai.chat.completions.create({
+      model: 'gpt-5.4-mini',
+      messages: [{ role: 'user', content: 'Patch it' }],
+    });
+    expect(patched.choices[0]?.message.content).toBe(answers.openaiJson);
+    const stream = await openai.chat.completions.create({
+      model: 'gpt-5.4-mini',
+      messages: [{ role: 'user', content: 'Fix the bug' }],
+      stream: true,
+      stream_options: { include_usage: true },
+    });
+    let streamed = '';
+    for await (const chunk of stream) streamed += chunk.choices[0]?.delta.content ?? '';
+    expect(streamed).toBe(answers.openaiStream);
+    const embedded = await openai.embeddings.create({
+      model: 'text-embedding-3-small',
+      input: 'checkout p99',
+    });
+    expect(embedded.data[0]?.embedding).toEqual(answers.embedding);
+
+    // A changed prompt is refused, once, and the SDK's error says what changed.
+    await expect(
+      openai.chat.completions.create({
+        model: 'openai/gpt-5.4-mini',
+        messages: [{ role: 'user', content: 'Route me elsewhere' }],
+      }),
+    ).rejects.toThrow(/404.*departs from recorded step 7 at messages\[0\]\.content/);
+
+    replay.child.kill('SIGTERM');
+    expect(await replay.exited).toBe(1);
+    expect(replay.log.at(-1)).toMatch(/7 calls replayed, 1 not recorded/);
+    expect(provider.requests).toHaveLength(requestsWhileRecording);
   });
 
   it('tells which calls the agent made, also those the proxy and the relay recorded', () => {

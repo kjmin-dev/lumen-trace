@@ -15,6 +15,7 @@ use lumen_trace_format::{
 use lumen_trace_recorder::daemon::{self, DaemonConfig, LiveRoute};
 use lumen_trace_recorder::pricing::PriceTable;
 use lumen_trace_recorder::proxy::{self, ProxyConfig, Route, RouteKind};
+use lumen_trace_recorder::replay::{self, Cassette, ReplayObserver};
 use lumen_trace_recorder::{RecordObserver, RecordOutcome, Recorder, mcp, now_ms};
 use serde_json::json;
 
@@ -136,6 +137,31 @@ enum Command {
         #[arg(long, default_value = "http://localhost:5173/", value_name = "URL")]
         console_url: String,
     },
+    /// Answer an agent's model and MCP calls from a recorded run, without network or API keys: for tests and
+    /// for changing an agent's code against fixed answers.
+    ///
+    /// Point the agent at it as at `lumen-trace proxy` (`OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1`,
+    /// MCP clients at `http://127.0.0.1:8787/NAME`). A call is answered with the recording of the same call,
+    /// in whatever order calls come; one that was not recorded gets a 404 that says where it departs from the
+    /// recorded one. Exits with 1 if there was such a call.
+    Replay {
+        /// Path to the `.trace` archive; it is only read.
+        archive: PathBuf,
+        /// The run to answer from. May be left out if the archive holds one run.
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Address to listen on. Port 0 picks a free port; the address is printed on start.
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        listen: SocketAddr,
+    },
+    /// Add the runs of an exported bundle to an archive: runs another archive exported, or forks that
+    /// `ForkSession` made in TypeScript or Python.
+    Import {
+        /// Path to the `.trace` archive; created if there is none.
+        archive: PathBuf,
+        /// The JSON bundle. A run whose parent is in neither the bundle nor the archive is refused.
+        bundle: PathBuf,
+    },
     /// Create a cassette-replayed fork branch inside an archive starting at `from_step`.
     Fork {
         /// Path to the `.trace` archive.
@@ -239,6 +265,11 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             routes.into_iter().chain(mcp_routes).collect(),
             prices.as_deref(),
         ),
+        Command::Replay {
+            archive,
+            run_id,
+            listen,
+        } => run_replay(&archive, run_id, listen),
         Command::Mcp {
             target,
             name,
@@ -266,8 +297,15 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
 
 fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
     match command {
-        Command::Proxy { .. } | Command::Mcp { .. } | Command::Serve { .. } => {
-            unreachable!("handled by run")
+        Command::Proxy { .. }
+        | Command::Mcp { .. }
+        | Command::Serve { .. }
+        | Command::Replay { .. } => unreachable!("handled by run"),
+        Command::Import { archive, bundle } => {
+            let bundle = std::fs::read(&bundle)?;
+            let runs = TraceArchive::open(&archive)?.import_bundle(&bundle)?;
+            println!("Imported {} into {}", runs.join(", "), archive.display());
+            Ok(())
         }
         Command::Demo { output } => {
             write_demo_archive(&output)?;
@@ -574,6 +612,65 @@ fn run_proxy(
         None => eprintln!("lumen-trace proxy stopped before every step was written"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The run `wanted`, or the only one there is.
+fn run_to_replay(store: &TraceArchive, wanted: Option<String>) -> Result<String, Box<dyn Error>> {
+    let runs: Vec<String> = store
+        .summarize_runs()?
+        .into_iter()
+        .map(|run| run.metadata.run_id)
+        .collect();
+    match (wanted, runs.as_slice()) {
+        (Some(wanted), _) if runs.contains(&wanted) => Ok(wanted),
+        (Some(wanted), _) => {
+            Err(format!("no run `{wanted}`; there are: {}", runs.join(", ")).into())
+        }
+        (None, [only]) => Ok(only.clone()),
+        (None, []) => Err("the archive holds no run".into()),
+        (None, _) => Err(format!("choose a run with --run-id: {}", runs.join(", ")).into()),
+    }
+}
+
+fn run_replay(
+    archive: &Path,
+    run_id: Option<String>,
+    listen: SocketAddr,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let store = TraceArchive::open_read_only(archive)?;
+    let run_id = run_to_replay(&store, run_id)?;
+    let cassette = Cassette::new(store, &run_id)?;
+    if cassette.unplayed() == 0 {
+        return Err(format!("run `{run_id}` holds no call that `proxy` recorded").into());
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let report = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind(listen)
+            .await
+            .map_err(|err| format!("could not listen on {listen}: {err}"))?;
+        let base = format!("http://{}", listener.local_addr()?);
+        eprintln!("lumen-trace replay listening on {base}");
+        eprintln!(
+            "answering from {} calls of run `{run_id}`; e.g. OPENAI_BASE_URL={base}/openai/v1  ANTHROPIC_BASE_URL={base}/anthropic",
+            cassette.unplayed()
+        );
+        let observer: ReplayObserver = Box::new(|line| eprintln!("replay: {line}"));
+        let (stop, _) = shutdown_signals();
+        replay::serve(listener, cassette, observer, stop)
+            .await
+            .map_err(Box::<dyn Error>::from)
+    })?;
+    eprintln!(
+        "lumen-trace replay stopped: {} calls replayed, {} not recorded, {} recorded calls not made",
+        report.replayed, report.missed, report.unplayed
+    );
+    Ok(if report.missed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// Two futures: one that resolves at the first Ctrl-C (or SIGTERM, where there is one), and one at the

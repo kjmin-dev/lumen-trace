@@ -558,7 +558,7 @@ pub(crate) struct CallRecord {
 }
 
 /// The JSON object a call sent.
-enum CallRequest {
+pub(crate) enum CallRequest {
     Parsed(Value),
     /// The body as it arrived, parsed only when the call is recorded.
     Sent {
@@ -570,7 +570,7 @@ enum CallRequest {
 
 impl CallRequest {
     /// The object, `None` for JSON of another kind or no JSON at all, or why the body cannot be read.
-    fn parse(self) -> Result<Option<Value>, String> {
+    pub(crate) fn parse(self) -> Result<Option<Value>, String> {
         let parsed = match self {
             Self::Parsed(request) => return Ok(Some(request)),
             Self::Sent {
@@ -1066,7 +1066,7 @@ async fn handle_otlp(
 }
 
 /// An empty `ExportTraceServiceResponse`: full success.
-fn otlp_success(protobuf: bool) -> Response<ProxyBody> {
+pub(crate) fn otlp_success(protobuf: bool) -> Response<ProxyBody> {
     if protobuf {
         bytes_response(StatusCode::OK, "application/x-protobuf", Bytes::new())
     } else {
@@ -1478,7 +1478,7 @@ impl CallRecord {
 }
 
 /// Embedding endpoints (`/v1/embeddings`, Gemini's `:embedContent`) record `embedding` steps.
-fn kind_of(path: &str) -> StepKind {
+pub(crate) fn kind_of(path: &str) -> StepKind {
     if path.ends_with("/embeddings")
         || path.ends_with(":embedContent")
         || path.ends_with(":batchEmbedContents")
@@ -1490,7 +1490,7 @@ fn kind_of(path: &str) -> StepKind {
 }
 
 /// The model a call names: the body's `model`, or Gemini's `/models/{model}:method` path segment.
-fn model_of(request: &Value, path: &str) -> Option<String> {
+pub(crate) fn model_of(request: &Value, path: &str) -> Option<String> {
     request
         .get("model")
         .and_then(Value::as_str)
