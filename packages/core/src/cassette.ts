@@ -1,6 +1,7 @@
 import type {
   JsonValue,
   LiveExecutor,
+  LiveStepResult,
   StepExecutionRequest,
   StepKind,
   TraceRun,
@@ -99,14 +100,20 @@ export interface ForkSessionOptions {
  * each request is canonically equivalent (same kind, target and canonical JSON) to the recorded one, then
  * switches to `liveExecutor` from `forkStepIndex` onward. Works for runs recorded by `ForkSession` and for
  * runs exported from a `.trace` archive alike.
+ *
+ * Steps may run in parallel, as an agent's tool calls do: each takes its index when `executeStep` is called,
+ * not when it finishes. A live step that fails gives its index back to the next call.
  */
 export class ForkSession {
   private readonly parentRun: TraceRun;
   private readonly newRunId: string;
   private readonly forkStepIndex: number;
   private readonly liveExecutor: LiveExecutor;
-  private readonly recordedSteps: TraceStep[] = [];
+  /** By step index; a live step still running, or one that failed, has no entry. */
+  private readonly recordedSteps = new Map<number, TraceStep>();
   private cursor = 0;
+  /** Indexes below `cursor` whose live step failed, lowest first. */
+  private readonly released: number[] = [];
   private clockMs: number;
 
   constructor(options: ForkSessionOptions) {
@@ -118,7 +125,7 @@ export class ForkSession {
   }
 
   async executeStep(req: StepExecutionRequest): Promise<TraceStep> {
-    const index = this.cursor;
+    const index = this.released[0] ?? this.cursor;
     const clientKey = () => computeClientCassetteKey(req.kind, req.modelOrServer, req.request);
 
     if (index < this.forkStepIndex) {
@@ -149,14 +156,24 @@ export class ForkSession {
         costMicrodollars: 0,
         replayedFromCassette: true,
       };
-      this.recordedSteps.push(replayed);
+      this.recordedSteps.set(index, replayed);
       this.cursor += 1;
       return replayed;
     }
 
     const startedAtMs = this.clockMs;
-    const live = await this.liveExecutor(index, req);
-    this.clockMs += live.durationMs;
+    if (this.released.length > 0) this.released.shift();
+    else this.cursor += 1;
+    let live: LiveStepResult;
+    try {
+      live = await this.liveExecutor(index, req);
+    } catch (error) {
+      this.released.push(index);
+      this.released.sort((a, b) => a - b);
+      throw error;
+    }
+    // Steps that ran in parallel started together, so the clock moves on by the longest, not the sum.
+    this.clockMs = Math.max(this.clockMs, startedAtMs + live.durationMs);
     const fresh: TraceStep = {
       stepIndex: index,
       kind: req.kind,
@@ -173,19 +190,25 @@ export class ForkSession {
       request: req.request,
       response: live.response,
     };
-    this.recordedSteps.push(fresh);
-    this.cursor += 1;
+    this.recordedSteps.set(index, fresh);
     return fresh;
   }
 
+  /** The run so far. Steps that failed or are still running are left out, and those after them move up. */
   toRun(): TraceRun {
+    const steps: TraceStep[] = [];
+    for (let index = 0; index < this.cursor; index += 1) {
+      const step = this.recordedSteps.get(index);
+      if (step)
+        steps.push(step.stepIndex === steps.length ? step : { ...step, stepIndex: steps.length });
+    }
     return {
       runId: this.newRunId,
       agentName: this.parentRun.agentName,
-      createdAtMs: this.recordedSteps[0]?.startedAtMs ?? this.clockMs,
+      createdAtMs: steps[0]?.startedAtMs ?? this.clockMs,
       parentRunId: this.parentRun.runId,
       forkStepIndex: this.forkStepIndex,
-      steps: [...this.recordedSteps],
+      steps,
     };
   }
 }

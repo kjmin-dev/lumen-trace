@@ -254,6 +254,11 @@ describe('readModelAnswer', () => {
     ['body', { status: 400, body: { error: { message: 'bad schema' } } }, 'bad schema'],
     ['text', { status: 503, body_text: 'busy' }, 'busy'],
     ['status only', { status: 500, body: {} }, 'HTTP 500'],
+    [
+      'given up',
+      { client_disconnected: true, route: 'openai' },
+      'the client disconnected before the provider answered',
+    ],
     ['broken stream', { status: 200, text: 'a', events: [], upstream_error: 'reset' }, 'reset'],
     [
       'error event',

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   computeClientCassetteKey,
   ForkSession,
+  parseTraceRun,
   ReplayDivergenceError,
   toLumenTicksSeries,
   toTimelineSwimlanes,
@@ -160,5 +161,74 @@ describe('ForkSession & deterministic cassette replay', () => {
         request: { messages: [{ role: 'user', content: 'mutated prompt before fork' }], temp: 0 },
       }),
     ).rejects.toBeInstanceOf(ReplayDivergenceError);
+  });
+});
+
+const parallelCall = (name: string) => ({
+  kind: 'mcp_tool_call' as const,
+  name,
+  modelOrServer: 'mcp://fs',
+  request: { name },
+});
+
+const forkAtTheStart = (durations: { readonly [name: string]: number }) => {
+  const indexes: number[] = [];
+  const session = new ForkSession({
+    parentRun: makeFixtureRun(),
+    newRunId: 'run-parallel',
+    forkStepIndex: 0,
+    nowMs: 1_000,
+    liveExecutor: async (index, req) => {
+      indexes.push(index);
+      const durationMs = durations[req.name];
+      // Shorter steps finish first, whatever order they started in.
+      await new Promise((resolve) => setTimeout(resolve, durationMs ?? 0));
+      if (durationMs === undefined) throw new Error(`${req.name} failed`);
+      return {
+        durationMs,
+        ttftMs: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        costMicrodollars: 0,
+        response: req.name,
+      };
+    },
+  });
+  return { session, indexes };
+};
+
+describe('ForkSession with parallel steps', () => {
+  it('numbers steps in the order they start and records a valid run', async () => {
+    const { session, indexes } = forkAtTheStart({ a: 30, b: 1, c: 10 });
+    const steps = await Promise.all(
+      ['a', 'b', 'c'].map((n) => session.executeStep(parallelCall(n))),
+    );
+    expect(steps.map((s) => [s.name, s.stepIndex, s.startedAtMs])).toEqual([
+      ['a', 0, 1_000],
+      ['b', 1, 1_000],
+      ['c', 2, 1_000],
+    ]);
+    expect(indexes).toEqual([0, 1, 2]);
+    const next = await session.executeStep(parallelCall('b'));
+    expect([next.stepIndex, next.startedAtMs]).toEqual([3, 1_030]);
+    const run = parseTraceRun(session.toRun());
+    expect(run.steps.map((s) => s.name)).toEqual(['a', 'b', 'c', 'b']);
+  });
+
+  it('gives the index of a failed step to the next one', async () => {
+    const { session, indexes } = forkAtTheStart({ a: 1, c: 5 });
+    const settled = await Promise.allSettled(
+      ['a', 'broken', 'c'].map((n) => session.executeStep(parallelCall(n))),
+    );
+    expect(settled.map((s) => s.status)).toEqual(['fulfilled', 'rejected', 'fulfilled']);
+    const unfinished = parseTraceRun(session.toRun());
+    expect(unfinished.steps.map((s) => [s.name, s.stepIndex])).toEqual([
+      ['a', 0],
+      ['c', 1],
+    ]);
+    const retried = await session.executeStep(parallelCall('a'));
+    expect(retried.stepIndex).toBe(1);
+    expect(indexes).toEqual([0, 1, 2, 1]);
+    expect(session.toRun().steps.map((s) => s.name)).toEqual(['a', 'a', 'c']);
   });
 });
