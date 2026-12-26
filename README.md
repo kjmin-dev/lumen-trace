@@ -88,7 +88,7 @@ Wrap each stdio MCP server in the client's configuration so its requests land in
 }
 ```
 
-`LUMEN_TRACE_ARCHIVE`, `LUMEN_TRACE_RUN_ID` and `LUMEN_TRACE_AGENT` set the same options from the environment. Stop the proxy with Ctrl-C; it finishes writing every recorded step before it exits and numbers the run's steps in the order the calls started. `lumen-trace mcp` passes the client's shutdown on to the server and records requests left unanswered. An archive can be opened in the console while it is still being recorded.
+`LUMEN_TRACE_ARCHIVE`, `LUMEN_TRACE_RUN_ID` and `LUMEN_TRACE_AGENT` set the same options from the environment. Stop the proxy with Ctrl-C; it lets calls in flight finish (press it again to cut them off), writes every recorded step before it exits and numbers the run's steps in the order the calls started. `lumen-trace mcp` passes the client's shutdown on to the server and records requests left unanswered. An archive can be opened in the console while it is still being recorded.
 
 Run the measurement gates (release build; targets are for Apple M-series):
 
