@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenAI } from '@google/genai';
-import type { TraceBundle, TraceStep } from '@lumen-trace/core';
+import { type TraceBundle, type TraceStep, tokenArrivals } from '@lumen-trace/core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -105,6 +105,8 @@ describe('an agent built on the real SDKs', () => {
   let proxy: LumenTraceProcess;
   let bundle: TraceBundle;
   let steps: readonly TraceStep[];
+  /** `steps` without the agent's turn, which begins first. */
+  let calls: readonly TraceStep[];
   /** What each client got back, asserted below: the proxy and the relay must pass every answer through. */
   const answers: Record<string, unknown> = {};
 
@@ -331,6 +333,7 @@ describe('an agent built on the real SDKs', () => {
     bundle = await readArchive(archive);
     const [run] = bundle.runs;
     steps = run?.steps ?? [];
+    calls = steps.slice(1);
   });
 
   afterAll(async () => {
@@ -356,6 +359,7 @@ describe('an agent built on the real SDKs', () => {
   it('records every call once into one run, in start order', () => {
     expect(bundle.runs.map((r) => [r.runId, r.agentName])).toEqual([[RUN_ID, 'sdk-e2e-agent']]);
     expect(steps.map((s) => [s.kind, s.name, s.modelOrServer])).toEqual([
+      ['subagent_spawn', 'triage', 'agent://triage'],
       ['mcp_request', 'initialize', 'mcp://weather'],
       ['mcp_request', 'initialize', 'mcp://e2e-files'],
       ['llm_completion', 'POST /v1/chat/completions', 'gpt-5.4-mini'],
@@ -380,11 +384,31 @@ describe('an agent built on the real SDKs', () => {
     expect(proxy.log.join('\n')).toMatch(/\(3 spans already recorded by the proxy or a relay\)/);
   });
 
+  it('tells which calls the agent made, also those the proxy and the relay recorded', () => {
+    const underAgent = steps.filter((s) => s.parentStepIndex === 0);
+    expect(underAgent.map((s) => s.name)).toEqual([
+      'POST /v1/chat/completions',
+      'tools/call:forecast',
+      'tools/call:read_file',
+      'lookup_runbook',
+      'embeddings text-embedding-3-large',
+      'chat claude-sonnet-4-6',
+    ]);
+    expect(underAgent[0]?.request).toMatchObject({ messages: [{ content: 'Patch it' }] });
+    expect(new Set(steps.map((s) => s.outcome))).toEqual(new Set(['ok']));
+  });
+
+  it('keeps when each part of an answer arrived', () => {
+    const arrivals = tokenArrivals(calls[2]?.response ?? null);
+    expect(arrivals.map((a) => a.text).join('')).toBe('Hello world');
+    expect(arrivals[0]?.ms).toBe(calls[2]?.ttftMs);
+  });
+
   it('prices calls at list price, or as the provider reports', () => {
     const cost = (i: number) => [
-      steps[i]?.inputTokens,
-      steps[i]?.outputTokens,
-      steps[i]?.costMicrodollars,
+      calls[i]?.inputTokens,
+      calls[i]?.outputTokens,
+      calls[i]?.costMicrodollars,
     ];
     // gpt-5.4-mini: 200 uncached at $0.75, 1,000 cached at $0.075, 40 out at $4.50 per million.
     expect(cost(2)).toEqual([1200, 40, 150 + 75 + 180]);
@@ -397,32 +421,32 @@ describe('an agent built on the real SDKs', () => {
     expect(cost(6)).toEqual([50, 10, 123]);
     expect(cost(7)).toEqual([8, 0, 0]);
     expect(cost(12)).toEqual([1000, 100, 3000 + 1500]);
-    expect(steps[2]?.ttftMs).not.toBeNull();
+    expect(calls[2]?.ttftMs).not.toBeNull();
   });
 
   it('records MCP requests and span content the way a replay needs them', () => {
-    expect(steps[8]?.request).toEqual({
+    expect(calls[8]?.request).toEqual({
       method: 'tools/call',
       params: { name: 'forecast', arguments: { city: 'Seoul' } },
     });
-    expect(steps[8]?.response).toEqual({
+    expect(calls[8]?.response).toEqual({
       result: { content: [{ type: 'text', text: 'sunny in Seoul' }] },
     });
-    expect(steps[9]?.response).toEqual({
+    expect(calls[9]?.response).toEqual({
       result: { content: [{ type: 'text', text: 'contents of src/lib.rs' }] },
     });
-    expect(steps[10]?.request).toEqual({
+    expect(calls[10]?.request).toEqual({
       name: 'lookup_runbook',
       arguments: { service: 'checkout' },
     });
-    expect(steps[10]?.response).toMatchObject({ result: { steps: 3 }, call_id: 'call_7' });
-    expect(steps[12]?.request).toEqual({
+    expect(calls[10]?.response).toMatchObject({ result: { steps: 3 }, call_id: 'call_7' });
+    expect(calls[12]?.request).toEqual({
       operation: 'chat',
       provider: 'anthropic',
       model: 'claude-sonnet-4-6',
       messages: [{ role: 'user', parts: [{ type: 'text', content: 'Plan' }] }],
     });
-    expect(steps[12]?.response).toMatchObject({ otel: { service: 'sdk-e2e-agent' } });
+    expect(calls[12]?.response).toMatchObject({ otel: { service: 'sdk-e2e-agent' } });
   });
 
   it('passes credentials through without recording them', () => {

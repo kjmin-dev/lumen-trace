@@ -8,6 +8,9 @@ export type StepKind =
   | 'tool_call'
   | 'embedding';
 
+/** How a step ended. `incomplete`: nobody saw the whole answer. */
+export type StepOutcome = 'ok' | 'error' | 'cancelled' | 'incomplete';
+
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue =
   | JsonPrimitive
@@ -27,6 +30,10 @@ export interface TraceStep {
   readonly outputTokens: number;
   readonly costMicrodollars: number;
   readonly replayedFromCassette: boolean;
+  /** Absent or `null` in recordings that predate it. */
+  readonly outcome?: StepOutcome | null;
+  /** The step this one was made under: the agent (`subagent_spawn`) whose turn it is part of. */
+  readonly parentStepIndex?: number | null;
   readonly request: JsonValue;
   readonly response: JsonValue;
 }

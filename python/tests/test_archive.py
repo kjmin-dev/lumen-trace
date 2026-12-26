@@ -76,6 +76,25 @@ class ArchiveTest(unittest.TestCase):
                 )
         self.assertEqual(read_trace_archive(path), before)
 
+    def test_outcomes_and_parents_are_read_where_archives_have_them(self) -> None:
+        path = self.copy()
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        with db:
+            db.execute("UPDATE steps SET span_id = 'a' || step_index, parent_span_id = 'a0'")
+            db.execute("UPDATE steps SET outcome = 'error' WHERE step_index = 1")
+        steps = read_trace_archive(path).runs[0].steps
+        self.assertEqual(
+            [(step.outcome, step.parent_step_index) for step in steps[:3]],
+            [("ok", None), ("error", 0), ("ok", 0)],
+        )
+        with db:
+            for column in ("outcome", "span_id", "parent_span_id"):
+                db.execute(f"ALTER TABLE steps DROP COLUMN {column}")
+            db.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+        step = read_trace_archive(path).runs[0].steps[0]
+        self.assertEqual((step.outcome, step.parent_step_index), (None, None))
+
     def test_tampered_payloads_are_refused(self) -> None:
         path = self.copy()
         self.edit(

@@ -8,11 +8,14 @@
 //! - an MCP request (`mcp.method.name`): the same step the MCP relay records for it;
 //! - any other `execute_tool` operation: a `tool_call` step for `tool://{gen_ai.tool.name}`.
 //!
-//! Agent spans (`invoke_agent`, `create_agent`) and spans outside these conventions record nothing. The
-//! request keeps what a replay must match (operation, model, messages, tool definitions, parameters);
+//! - an agent's turn (`invoke_agent`): a `subagent_spawn` step for `agent://{gen_ai.agent.name}`, which the
+//!   steps made under it belong to.
+//!
+//! `create_agent` spans and spans outside these conventions record nothing, but steps made under them belong
+//! to whatever encloses them. The request keeps what a replay must match (operation, model, messages, tool definitions, parameters);
 //! trace and span ids, which differ every run, go in the response under `otel`.
 
-use lumen_trace_format::{StepInput, StepKind};
+use lumen_trace_format::{SpanLink, StepInput, StepKind};
 use lumen_trace_proxy::{RpcInitiator, TokenUsage};
 use serde_json::{Map, Value};
 
@@ -42,6 +45,7 @@ pub fn step_for(span: &Span, prices: &PriceTable) -> Option<SpanStep> {
         }
         Some("embeddings") => Some(model_step(span, prices, StepKind::Embedding)),
         Some("execute_tool") => Some(tool_step(span)),
+        Some("invoke_agent") => Some(agent_step(span)),
         Some(_) => None,
         // OpenLLMetry before it adopted `gen_ai.operation.name`.
         None => match span.attr_str("llm.request.type") {
@@ -105,6 +109,14 @@ fn indexed_messages(span: &Span, prefix: &str) -> Option<Value> {
     (!messages.is_empty()).then(|| Value::Array(messages.into_iter().map(Value::Object).collect()))
 }
 
+fn span_link(span: &Span) -> SpanLink {
+    let id = |id: &str| (!id.is_empty()).then(|| id.to_owned());
+    SpanLink {
+        span_id: id(&span.span_id),
+        parent_span_id: id(&span.parent_span_id),
+    }
+}
+
 fn otel_ids(span: &Span) -> Value {
     let mut ids = Map::new();
     ids.insert("trace_id".to_owned(), Value::from(span.trace_id.clone()));
@@ -161,6 +173,7 @@ fn step(
         replayed_from_cassette: false,
         request_json,
         response_json,
+        span: span_link(span),
     }
 }
 
@@ -426,6 +439,63 @@ fn tool_step(span: &Span) -> SpanStep {
     }
 }
 
+/// An agent's turn. Its token counts, when it has them, are those of the model calls under it: they go in
+/// the response only, so a run's totals count each token once.
+fn agent_step(span: &Span) -> SpanStep {
+    let agent = span
+        .attr_str("gen_ai.agent.name")
+        .or_else(|| span.name.strip_prefix("invoke_agent "))
+        .unwrap_or("agent");
+    let mut request = Map::new();
+    request.insert("agent".to_owned(), Value::from(agent));
+    for (key, field) in [
+        ("gen_ai.agent.description", "description"),
+        ("gen_ai.request.model", "model"),
+        ("gen_ai.system_instructions", "system_instructions"),
+        ("gen_ai.input.messages", "messages"),
+    ] {
+        if let Some(value) = content_attr(span, key) {
+            request.insert(field.to_owned(), json_attr(value));
+        }
+    }
+    let mut response = Map::new();
+    if let Some(messages) = content_attr(span, "gen_ai.output.messages") {
+        response.insert("messages".to_owned(), json_attr(messages));
+    }
+    let usage: Map<String, Value> = [
+        ("input_tokens", "gen_ai.usage.input_tokens"),
+        ("output_tokens", "gen_ai.usage.output_tokens"),
+    ]
+    .into_iter()
+    .filter_map(|(field, key)| Some((field.to_owned(), Value::from(count(span, &[key])?))))
+    .collect();
+    if !usage.is_empty() {
+        response.insert("usage".to_owned(), Value::Object(usage));
+    }
+    if let Some(error) = error_of(span) {
+        response.insert("error".to_owned(), error);
+    }
+    response.insert("otel".to_owned(), otel_ids(span));
+    let target = format!("agent://{agent}");
+    SpanStep {
+        same_call: SameCall {
+            kind: StepKind::SubagentSpawn,
+            model_or_server: vec![target.clone()],
+            name: None,
+            // Only the span itself tells of an agent's turn: two turns side by side are two steps.
+            tolerance_ms: -1,
+        },
+        step: step(
+            span,
+            StepKind::SubagentSpawn,
+            agent.to_owned(),
+            target,
+            Value::Object(request),
+            Value::Object(response),
+        ),
+    }
+}
+
 /// Whether `span` reports an MCP request, and from which side.
 pub fn mcp_side(span: &Span) -> Option<(&str, bool)> {
     let method = span.attr_str("mcp.method.name")?;
@@ -628,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_become_tool_calls_and_agents_are_skipped() {
+    fn tools_become_tool_calls_and_agents_enclose_them() {
         let tool = span(
             "execute_tool lookup",
             SpanKind::Internal,
@@ -644,8 +714,43 @@ mod tests {
             json!({"name": "lookup", "arguments": {"q": 1}})
         );
         assert_eq!(step.response_json["call_id"], json!("call_1"));
+
+        let turn = span(
+            "invoke_agent triage",
+            SpanKind::Internal,
+            &json!({
+                "gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": "triage",
+                "gen_ai.request.model": "gpt-4o",
+                "gen_ai.usage.input_tokens": 7, "gen_ai.usage.output_tokens": 3
+            }),
+        );
+        let SpanStep { step, same_call } =
+            step_for(&turn, &PriceTable::builtin()).expect("agent step");
+        assert_eq!(
+            (step.kind, step.name.as_str(), step.model_or_server.as_str()),
+            (StepKind::SubagentSpawn, "triage", "agent://triage")
+        );
+        assert_eq!(
+            step.request_json,
+            json!({"agent": "triage", "model": "gpt-4o"})
+        );
+        assert_eq!(
+            step.response_json["usage"],
+            json!({"input_tokens": 7, "output_tokens": 3})
+        );
+        assert_eq!(
+            (
+                step.input_tokens,
+                step.output_tokens,
+                step.cost_microdollars
+            ),
+            (0, 0, 0),
+            "the calls under it carry the tokens"
+        );
+        assert_eq!(same_call.kind, StepKind::SubagentSpawn);
+
         for skipped in [
-            json!({"gen_ai.operation.name": "invoke_agent", "gen_ai.request.model": "gpt-4o"}),
+            json!({"gen_ai.operation.name": "create_agent", "gen_ai.agent.name": "triage"}),
             json!({"http.request.method": "POST"}),
         ] {
             assert!(

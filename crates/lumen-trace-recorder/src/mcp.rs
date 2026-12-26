@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lumen_trace_format::{StepInput, StepKind};
+use lumen_trace_format::{SpanLink, StepInput, StepKind};
 use lumen_trace_proxy::{CompletedMcpSpan, McpTap, RpcInitiator, UnansweredMcpRequest};
 use serde_json::{Map, Value, json};
 
@@ -377,12 +377,38 @@ pub(crate) fn describe_request(
     (kind, name, Value::Object(request))
 }
 
+/// The span a W3C `traceparent` (`00-{trace id}-{span id}-{flags}`) names as the caller.
+pub(crate) fn caller_span(traceparent: &str) -> SpanLink {
+    let parent = traceparent
+        .split('-')
+        .nth(2)
+        .filter(|id| {
+            id.len() == 16
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && id.bytes().any(|b| b != b'0')
+        })
+        .map(str::to_ascii_lowercase);
+    SpanLink {
+        span_id: None,
+        parent_span_id: parent,
+    }
+}
+
+/// The caller's span, which instrumented MCP clients pass on in `params._meta`.
+fn caller_of(request: &Value) -> SpanLink {
+    request
+        .pointer("/params/_meta/traceparent")
+        .and_then(Value::as_str)
+        .map_or_else(SpanLink::default, caller_span)
+}
+
 fn mcp_step(
     (kind, name, request_json): (StepKind, String, Value),
     server_name: &str,
     started_at_ms: i64,
     duration_ms: u32,
     response_json: Value,
+    span: SpanLink,
 ) -> StepInput {
     StepInput {
         step_index: 0,
@@ -398,6 +424,7 @@ fn mcp_step(
         replayed_from_cassette: false,
         request_json,
         response_json,
+        span,
     }
 }
 
@@ -422,6 +449,7 @@ pub(crate) fn step_for(span: &CompletedMcpSpan, server_name: &str) -> StepInput 
         span.started_at_ms,
         span.duration_ms,
         Value::Object(response),
+        caller_of(&span.request),
     )
 }
 
@@ -442,6 +470,7 @@ fn unanswered_step_for(
         request.started_at_ms,
         u32::try_from(ended_at_ms.saturating_sub(request.started_at_ms)).unwrap_or(u32::MAX),
         response,
+        caller_of(&request.request),
     )
 }
 
@@ -488,6 +517,31 @@ mod tests {
             json!({"method":"tools/call","params":{"name":"read_file","arguments":{"path":"a"}}})
         );
         assert_eq!(step.response_json, json!({"result":{"content":[]}}));
+
+        let traced = step_for(
+            &span(
+                RpcInitiator::Client,
+                json!({"id":9,"method":"tools/list","params":{"_meta":{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01"}}}),
+                json!({"id":9,"result":{}}),
+            ),
+            "fs",
+        );
+        assert_eq!(
+            traced.span.parent_span_id.as_deref(),
+            Some("00f067aa0ba902b7")
+        );
+        assert_eq!(
+            traced.request_json,
+            json!({"method":"tools/list","params":{}})
+        );
+        for bad in [
+            "",
+            "00-x-y-z",
+            "00-0-0000000000000000-01",
+            "00-a-00f067aa0ba902b-01",
+        ] {
+            assert_eq!(caller_span(bad), SpanLink::default(), "{bad}");
+        }
 
         let mut given_up = span(
             RpcInitiator::Client,

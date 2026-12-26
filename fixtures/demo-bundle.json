@@ -22,6 +22,8 @@
           "outputTokens": 210,
           "costMicrodollars": 7500,
           "replayedFromCassette": false,
+          "outcome": "ok",
+          "parentStepIndex": null,
           "requestHash": "9030a58b77f00dac996c40dc073c1c0dd20266513e1dac933f7c2ca7af6e830d",
           "responseHash": "789d3d6e46bbfac8f2262bc4b6b08f98f2249eacc2cd36e73f5872c247b4f034"
         },
@@ -38,6 +40,8 @@
           "outputTokens": 0,
           "costMicrodollars": 0,
           "replayedFromCassette": false,
+          "outcome": "ok",
+          "parentStepIndex": null,
           "requestHash": "cc050598e51abaac433d1c1e078dd25de3806ddf2bf2e005234a2d00c4376251",
           "responseHash": "c3e83e2f62e67baf4574cd8b5e91ca0b0192ae1bd023fceb3a19a89ab8a62272"
         },
@@ -54,6 +58,8 @@
           "outputTokens": 340,
           "costMicrodollars": 11640,
           "replayedFromCassette": false,
+          "outcome": "ok",
+          "parentStepIndex": null,
           "requestHash": "407d4cda7da229c3f0a005147f25b0d3114fcc7ad3ef4a78f9f85767486e0a46",
           "responseHash": "9c6a7c565ce182173595abbbe2a2bf5d2f132d80f0fd807b38243ce6e02e4635"
         }
@@ -79,6 +85,8 @@
           "outputTokens": 210,
           "costMicrodollars": 0,
           "replayedFromCassette": true,
+          "outcome": "ok",
+          "parentStepIndex": null,
           "requestHash": "9030a58b77f00dac996c40dc073c1c0dd20266513e1dac933f7c2ca7af6e830d",
           "responseHash": "789d3d6e46bbfac8f2262bc4b6b08f98f2249eacc2cd36e73f5872c247b4f034"
         },
@@ -95,6 +103,8 @@
           "outputTokens": 0,
           "costMicrodollars": 0,
           "replayedFromCassette": true,
+          "outcome": "ok",
+          "parentStepIndex": null,
           "requestHash": "cc050598e51abaac433d1c1e078dd25de3806ddf2bf2e005234a2d00c4376251",
           "responseHash": "c3e83e2f62e67baf4574cd8b5e91ca0b0192ae1bd023fceb3a19a89ab8a62272"
         }

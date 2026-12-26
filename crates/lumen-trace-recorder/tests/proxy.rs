@@ -477,6 +477,44 @@ fn a_key_in_the_query_string_stays_out_of_the_archive_and_the_answer() {
     }
 }
 
+/// Each event of a stream is recorded with when it arrived, for looking at how the answer flowed.
+#[test]
+fn streamed_events_are_recorded_with_their_arrival() {
+    let (provider, _) = slow_provider(5);
+    let harness = Harness::start(
+        vec![Route::new("openai", &format!("http://{provider}")).expect("route")],
+        1 << 20,
+    );
+    let (status, _, _) = harness.exchange(
+        "POST",
+        "/openai/v1/chat/completions",
+        &[(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        )],
+        br#"{"model":"m","stream":true}"#,
+    );
+    assert_eq!(status, 200);
+    let archive = harness.stop();
+    let step = &archive.list_steps("run").expect("steps")[0];
+    assert_eq!(
+        step.span.parent_span_id.as_deref(),
+        Some("00f067aa0ba902b7"),
+        "the span that made the call"
+    );
+    let recorded = &archive.export_runs().expect("export")[0].steps[0];
+    let times: Vec<i64> = recorded.response["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|event| event["ms"].as_i64().expect("arrival"))
+        .collect();
+    assert_eq!(times.len(), 5);
+    assert!(times.is_sorted(), "{times:?}");
+    assert!(times[4] - times[0] >= 20, "10 ms apart: {times:?}");
+    assert_eq!(u32::try_from(times[0]).ok(), recorded.ttft_ms);
+}
+
 /// The order of keys is part of the prompt a provider renders tool schemas into, and of its cache key.
 #[test]
 fn a_recorded_request_keeps_the_key_order_it_was_sent_with() {
@@ -864,7 +902,7 @@ fn otlp_spans_are_recorded_once_alongside_what_the_proxy_saw() {
             "chat gpt-4o",
             3,
             "00000000000000a1",
-            "",
+            "00000000000000f1",
             started - 5,
             ended + 5,
             chat.clone(),
@@ -893,7 +931,7 @@ fn otlp_spans_are_recorded_once_alongside_what_the_proxy_saw() {
             "chat claude-haiku-4-5",
             3,
             "00000000000000c1",
-            "",
+            "00000000000000d1",
             started + 50,
             started + 90,
             json!({
@@ -901,7 +939,16 @@ fn otlp_spans_are_recorded_once_alongside_what_the_proxy_saw() {
                 "gen_ai.usage.input_tokens": 1000, "gen_ai.usage.output_tokens": 1000
             }),
         ),
-        // An agent span: not a call.
+        // A framework's own span, and the agent span it was made under: the calls belong to the agent.
+        (
+            "plan",
+            1,
+            "00000000000000f1",
+            "00000000000000d1",
+            started - 8,
+            ended + 50,
+            json!({"framework.step": "plan"}),
+        ),
         (
             "invoke_agent triage",
             1,
@@ -966,7 +1013,10 @@ fn otlp_spans_are_recorded_once_alongside_what_the_proxy_saw() {
     while let Ok(step) = harness.steps.recv_timeout(Duration::from_secs(2)) {
         written.push(step.name);
     }
-    assert_eq!(written, ["tools/call:forecast", "chat claude-haiku-4-5"]);
+    assert_eq!(
+        written,
+        ["tools/call:forecast", "chat claude-haiku-4-5", "triage"]
+    );
 
     let archive = harness.stop();
     let steps = &archive.export_runs().expect("export")[0].steps;
@@ -984,6 +1034,7 @@ fn otlp_spans_are_recorded_once_alongside_what_the_proxy_saw() {
     assert_eq!(
         shape,
         [
+            (StepKind::SubagentSpawn, "triage", "agent://triage", 0),
             (
                 StepKind::LlmCompletion,
                 "POST /v1/chat/completions",
@@ -1005,4 +1056,6 @@ fn otlp_spans_are_recorded_once_alongside_what_the_proxy_saw() {
         ],
         "in start order"
     );
+    let parents: Vec<Option<u32>> = steps.iter().map(|s| s.parent_step_index).collect();
+    assert_eq!(parents, [None, Some(0), None, Some(0)]);
 }

@@ -23,8 +23,9 @@ use spans::SpanReader;
 
 /// Version 2 added the `chunks` table and the `chunked` blob codec. Opening a version 1 archive upgrades
 /// it in place (the change is additive); archives newer than this build are refused. Version 3 added the
-/// `grouped` codec and the index spans are matched with; both are additive too.
-pub const TRACE_SCHEMA_VERSION: u32 = 3;
+/// `grouped` codec and the index spans are matched with, version 4 how each step ended and the span it
+/// belongs to; all are additive too.
+pub const TRACE_SCHEMA_VERSION: u32 = 4;
 
 /// Identifies a bundle [`TraceArchive::export_bundle`] writes; `parseTraceBundle` in `@lumen-trace/core`
 /// checks both fields.
@@ -137,6 +138,8 @@ pub enum StepKind {
     ToolCall,
     /// An embeddings request.
     Embedding,
+    /// An agent's turn, around the calls it makes (an OpenTelemetry `invoke_agent` span). It records what
+    /// belongs to it and is not a call to replay.
     SubagentSpawn,
     SystemCheckpoint,
 }
@@ -167,6 +170,80 @@ impl StepKind {
             _ => Self::SystemCheckpoint,
         }
     }
+}
+
+/// How a step ended, as its recorded response tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepOutcome {
+    Ok,
+    /// The provider, the server or the tool answered with an error, or could not be reached.
+    Error,
+    /// The side that asked gave up on the request and said so.
+    Cancelled,
+    /// Nobody saw the whole answer: the client hung up, the proxy stopped, or none came.
+    Incomplete,
+}
+
+impl StepOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Error => "error",
+            Self::Cancelled => "cancelled",
+            Self::Incomplete => "incomplete",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        [Self::Ok, Self::Error, Self::Cancelled, Self::Incomplete]
+            .into_iter()
+            .find(|outcome| outcome.as_str() == raw)
+    }
+
+    /// Reads the outcome out of a response as the recorders write them.
+    pub fn of(response: &Value) -> Self {
+        let set = |key: &str| response.get(key).and_then(Value::as_bool) == Some(true);
+        let present = |value: Option<&Value>| value.is_some_and(|v| !v.is_null());
+        let failed_event = |event: &Value| {
+            let data = event.get("data");
+            present(data.and_then(|d| d.get("error")))
+                || matches!(
+                    data.and_then(|d| d.get("type")).and_then(Value::as_str),
+                    Some("error" | "response.failed")
+                )
+        };
+        if set("cancelled") {
+            Self::Cancelled
+        } else if response
+            .get("status")
+            .and_then(Value::as_u64)
+            .is_some_and(|status| status >= 400)
+            || present(response.get("upstream_error"))
+            || present(response.get("error"))
+            || present(response.pointer("/body/error"))
+            || response.pointer("/result/isError").and_then(Value::as_bool) == Some(true)
+            || response
+                .get("events")
+                .and_then(Value::as_array)
+                .is_some_and(|events| events.iter().any(failed_event))
+        {
+            Self::Error
+        } else if set("unanswered") || set("client_disconnected") || set("proxy_stopped") {
+            Self::Incomplete
+        } else {
+            Self::Ok
+        }
+    }
+}
+
+/// Where a step stands in the agent's trace: span ids in lowercase hex, as W3C trace context writes them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpanLink {
+    /// The span that reports the step itself.
+    pub span_id: Option<String>,
+    /// The span the step was made under.
+    pub parent_span_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +302,7 @@ pub struct StepInput {
     pub replayed_from_cassette: bool,
     pub request_json: Value,
     pub response_json: Value,
+    pub span: SpanLink,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -243,6 +321,9 @@ pub struct StoredStep {
     pub replayed_from_cassette: bool,
     pub request_hash: String,
     pub response_hash: String,
+    /// `None` for steps recorded before archives kept it.
+    pub outcome: Option<StepOutcome>,
+    pub span: SpanLink,
 }
 
 /// Names a stored step for as long as the archive is open, whatever index it is renumbered to.
@@ -258,6 +339,10 @@ pub struct RunSummary {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cost_microdollars: u64,
+    /// Steps that ended in an error, were cancelled or got no whole answer.
+    pub failed_steps: u32,
+    /// Live steps that used tokens but cost nothing: their model has no price, so the total is too low.
+    pub unpriced_steps: u32,
 }
 
 /// Computes a deterministic SHA-256 hex digest over canonicalized JSON (recursively sorted object keys).
@@ -733,6 +818,9 @@ impl TraceArchive {
                  replayed_from_cassette INTEGER NOT NULL DEFAULT 0,
                  request_hash TEXT NOT NULL REFERENCES blobs(sha256),
                  response_hash TEXT NOT NULL REFERENCES blobs(sha256),
+                 outcome TEXT,
+                 span_id TEXT,
+                 parent_span_id TEXT,
                  PRIMARY KEY (run_id, step_index)
              );
 
@@ -765,6 +853,16 @@ impl TraceArchive {
         // rewrite it.
         let current = TRACE_SCHEMA_VERSION.to_string();
         if stored.as_deref() != Some(current.as_str()) {
+            for column in ["outcome", "span_id", "parent_span_id"] {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info('steps') WHERE name = ?1)",
+                    params![column],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    tx.execute_batch(&format!("ALTER TABLE steps ADD COLUMN {column} TEXT;"))?;
+                }
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
                 params![current],
@@ -944,6 +1042,7 @@ impl TraceArchive {
                 &step.model_or_server,
                 &step.request_json,
             ),
+            outcome: StepOutcome::of(&step.response_json),
         })
     }
 
@@ -1013,22 +1112,25 @@ impl TraceArchive {
             step.step_index,
             step.started_at_ms,
         )?;
-        let current: Option<String> = tx
+        let current: Option<(String, Option<String>)> = tx
             .query_row(
-                "SELECT cassette_key FROM steps WHERE run_id = ?1 AND step_index = ?2",
+                "SELECT cassette_key, parent_span_id FROM steps WHERE run_id = ?1 AND step_index = ?2",
                 params![parent_run_id, step.step_index],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if current.as_deref() != Some(replaces) {
+        let Some((_, enclosing)) = current.filter(|(key, _)| key == replaces) else {
             return Err(TraceFormatError::ForkPointChanged {
                 run_id: parent_run_id.to_owned(),
                 step_index: step.step_index,
             });
-        }
-        insert_step(&tx, new_run_id, step.step_index, step, &stored)?;
+        };
+        // The edited call is part of the same agent's turn as the one it replaces.
+        let mut step = step.clone();
+        step.span.parent_span_id = step.span.parent_span_id.or(enclosing);
+        insert_step(&tx, new_run_id, step.step_index, &step, &stored)?;
         tx.commit()?;
-        Ok(stored.into_step(step.step_index, step))
+        Ok(stored.into_step(step.step_index, &step))
     }
 
     /// One step of a run, or `None` when the run or the step does not exist.
@@ -1057,7 +1159,8 @@ impl TraceArchive {
 
     /// Appends `step` as [`Self::append_next_step`] does, unless the run already holds a record of the same
     /// call: a step of `step.kind`, started within `window` (inclusive, in ms since the epoch), for which
-    /// `is_same_call` returns true. Returns `None` when a match kept the step out.
+    /// `is_same_call` returns true. Returns `None` when a match kept the step out; the match then takes the
+    /// step's place in the agent's trace, unless it already has one.
     ///
     /// The check and the insert share one immediate transaction, so two processes recording the same call
     /// from different vantage points (a proxy and a span exporter) keep exactly one of them.
@@ -1071,7 +1174,7 @@ impl TraceArchive {
         window: (i64, i64),
         is_same_call: impl Fn(StepId, &StoredStep) -> bool,
     ) -> Result<Option<(StepId, StoredStep)>, TraceFormatError> {
-        let find_match = |conn: &Connection| -> Result<bool, TraceFormatError> {
+        let find_match = |conn: &Connection| -> Result<Option<StepId>, TraceFormatError> {
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {STEP_COLUMNS}, rowid FROM steps
                  WHERE run_id = ?1 AND kind = ?2 AND started_at_ms BETWEEN ?3 AND ?4
@@ -1081,20 +1184,23 @@ impl TraceArchive {
                 params![run_id, step.kind.as_str(), window.0, window.1],
                 |r| Ok((StepId(r.get("rowid")?), stored_step_from_row(r)?)),
             )?;
-            rows.try_fold(false, |found, row| {
+            rows.try_fold(None, |found, row| {
                 let (id, earlier) = row?;
-                Ok(found || is_same_call(id, &earlier))
+                Ok(found.or_else(|| is_same_call(id, &earlier).then_some(id)))
             })
         };
         // Skip storing payloads for a call already recorded; the check is repeated under the write lock.
-        if find_match(&self.conn)? {
+        if let Some(id) = find_match(&self.conn)? {
+            place_in_trace(&self.conn, id, &step.span)?;
             return Ok(None);
         }
         let stored = self.store_payloads(step)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if find_match(&tx)? {
+        if let Some(id) = find_match(&tx)? {
+            place_in_trace(&tx, id, &step.span)?;
+            tx.commit()?;
             return Ok(None);
         }
         let step_index: u32 = tx.query_row(
@@ -1156,6 +1262,46 @@ impl TraceArchive {
         Ok(true)
     }
 
+    /// Makes each step's parent the nearest enclosing span that is itself a step of the run. `parents` maps
+    /// spans that are not steps (an HTTP client's, a framework's own) to the spans they were made under.
+    pub fn resolve_parents(
+        &mut self,
+        run_id: &str,
+        parents: &HashMap<String, String>,
+    ) -> Result<(), TraceFormatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(i64, Option<String>, Option<String>)> = tx
+            .prepare(
+                "SELECT rowid, span_id, parent_span_id FROM steps
+                 WHERE run_id = ?1 AND (span_id IS NOT NULL OR parent_span_id IS NOT NULL)",
+            )?
+            .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let steps: HashSet<&str> = rows.iter().filter_map(|(_, id, _)| id.as_deref()).collect();
+        for (rowid, _, parent) in &rows {
+            let Some(direct) = parent.as_deref() else {
+                continue;
+            };
+            // Spans come from outside and could name each other in a circle.
+            let nearest =
+                std::iter::successors(Some(direct), |span| parents.get(*span).map(String::as_str))
+                    .take(1_000)
+                    .find(|span| steps.contains(span));
+            if let Some(nearest) = nearest
+                && nearest != direct
+            {
+                tx.execute(
+                    "UPDATE steps SET parent_span_id = ?2 WHERE rowid = ?1",
+                    params![rowid, nearest],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Copies committed pages from the write-ahead log into the main file without waiting for readers,
     /// so a copy of the main file alone (what a browser reads) holds every step committed so far.
     pub fn checkpoint(&self) -> Result<(), TraceFormatError> {
@@ -1187,7 +1333,10 @@ impl TraceArchive {
                     COALESCE(SUM(s.duration_ms), 0),
                     COALESCE(SUM(s.input_tokens), 0),
                     COALESCE(SUM(s.output_tokens), 0),
-                    COALESCE(SUM(s.cost_microdollars), 0)
+                    COALESCE(SUM(s.cost_microdollars), 0),
+                    COALESCE(SUM(s.outcome <> 'ok'), 0),
+                    COALESCE(SUM(s.cost_microdollars = 0 AND s.replayed_from_cassette = 0
+                                 AND s.input_tokens + s.output_tokens > 0), 0)
              FROM runs r
              LEFT JOIN steps s ON s.run_id = r.run_id
              GROUP BY r.run_id
@@ -1208,6 +1357,8 @@ impl TraceArchive {
                 total_input_tokens: r.get::<_, i64>(8)? as u64,
                 total_output_tokens: r.get::<_, i64>(9)? as u64,
                 total_cost_microdollars: r.get::<_, i64>(10)? as u64,
+                failed_steps: r.get(11)?,
+                unpriced_steps: r.get(12)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -1463,10 +1614,20 @@ impl TraceArchive {
     }
 
     fn outline(&self, meta: RunMetadata) -> Result<RunOutline, TraceFormatError> {
-        let steps = self
-            .list_steps(&meta.run_id)?
+        let stored = self.list_steps(&meta.run_id)?;
+        let by_span: HashMap<String, u32> = stored
+            .iter()
+            .filter_map(|step| Some((step.span.span_id.clone()?, step.step_index)))
+            .collect();
+        let steps = stored
             .into_iter()
             .map(|step| StepOutline {
+                outcome: step.outcome,
+                parent_step_index: step
+                    .span
+                    .parent_span_id
+                    .and_then(|parent| by_span.get(&parent).copied())
+                    .filter(|parent| *parent != step.step_index),
                 step_index: step.step_index,
                 kind: step.kind,
                 name: step.name,
@@ -1562,6 +1723,8 @@ impl TraceArchive {
                             output_tokens: step.output_tokens,
                             cost_microdollars: step.cost_microdollars,
                             replayed_from_cassette: step.replayed_from_cassette,
+                            outcome: step.outcome,
+                            parent_step_index: step.parent_step_index,
                         })
                     })
                     .collect::<Result<Vec<_>, TraceFormatError>>()?;
@@ -1690,6 +1853,7 @@ struct StoredPayloads {
     request_hash: String,
     response_hash: String,
     cassette_key: String,
+    outcome: StepOutcome,
 }
 
 impl StoredPayloads {
@@ -1709,13 +1873,15 @@ impl StoredPayloads {
             replayed_from_cassette: step.replayed_from_cassette,
             request_hash: self.request_hash,
             response_hash: self.response_hash,
+            outcome: Some(self.outcome),
+            span: step.span.clone(),
         }
     }
 }
 
 const STEP_COLUMNS: &str = "step_index, kind, name, model_or_server, cassette_key, started_at_ms,
      duration_ms, ttft_ms, input_tokens, output_tokens, cost_microdollars, replayed_from_cassette,
-     request_hash, response_hash";
+     request_hash, response_hash, outcome, span_id, parent_span_id";
 
 fn stored_step_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredStep> {
     let kind_str: String = r.get(1)?;
@@ -1736,7 +1902,27 @@ fn stored_step_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredStep> {
         replayed_from_cassette: replayed != 0,
         request_hash: r.get(12)?,
         response_hash: r.get(13)?,
+        outcome: r
+            .get::<_, Option<String>>(14)?
+            .as_deref()
+            .and_then(StepOutcome::parse),
+        span: SpanLink {
+            span_id: r.get(15)?,
+            parent_span_id: r.get(16)?,
+        },
     })
+}
+
+/// Gives a step recorded without a span of its own the place `span` has in the agent's trace.
+fn place_in_trace(conn: &Connection, id: StepId, span: &SpanLink) -> Result<(), TraceFormatError> {
+    if span.span_id.is_some() {
+        conn.prepare_cached(
+            "UPDATE steps SET span_id = ?2, parent_span_id = COALESCE(?3, parent_span_id)
+             WHERE rowid = ?1 AND span_id IS NULL",
+        )?
+        .execute(params![id.0, span.span_id, span.parent_span_id])?;
+    }
+    Ok(())
 }
 
 fn insert_step(
@@ -1750,8 +1936,9 @@ fn insert_step(
         "INSERT INTO steps (
             run_id, step_index, kind, name, model_or_server, cassette_key,
             started_at_ms, duration_ms, ttft_ms, input_tokens, output_tokens,
-            cost_microdollars, replayed_from_cassette, request_hash, response_hash
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            cost_microdollars, replayed_from_cassette, request_hash, response_hash,
+            outcome, span_id, parent_span_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
     )?
     .execute(params![
         run_id,
@@ -1769,6 +1956,9 @@ fn insert_step(
         i32::from(step.replayed_from_cassette),
         stored.request_hash,
         stored.response_hash,
+        stored.outcome.as_str(),
+        step.span.span_id,
+        step.span.parent_span_id,
     ])?;
     Ok(())
 }
@@ -1819,10 +2009,12 @@ fn insert_fork(
         "INSERT INTO steps (
             run_id, step_index, kind, name, model_or_server, cassette_key,
             started_at_ms, duration_ms, ttft_ms, input_tokens, output_tokens,
-            cost_microdollars, replayed_from_cassette, request_hash, response_hash
+            cost_microdollars, replayed_from_cassette, request_hash, response_hash,
+            outcome, span_id, parent_span_id
          )
          SELECT ?1, step_index, kind, name, model_or_server, cassette_key,
-                ?2, 0, 0, input_tokens, output_tokens, 0, 1, request_hash, response_hash
+                ?2, 0, 0, input_tokens, output_tokens, 0, 1, request_hash, response_hash,
+                outcome, span_id, parent_span_id
          FROM steps
          WHERE run_id = ?3 AND step_index < ?4
          ORDER BY step_index ASC",
@@ -1860,6 +2052,9 @@ pub struct StepOutline {
     pub output_tokens: u32,
     pub cost_microdollars: u64,
     pub replayed_from_cassette: bool,
+    pub outcome: Option<StepOutcome>,
+    /// The step this one was made under: the agent a subagent's calls belong to.
+    pub parent_step_index: Option<u32>,
     pub request_hash: String,
     pub response_hash: String,
 }
@@ -1890,6 +2085,8 @@ pub struct ExportedStep {
     pub output_tokens: u32,
     pub cost_microdollars: u64,
     pub replayed_from_cassette: bool,
+    pub outcome: Option<StepOutcome>,
+    pub parent_step_index: Option<u32>,
     pub request: Value,
     pub response: Value,
 }
@@ -2287,10 +2484,137 @@ mod tests {
                         replayed_from_cassette: false,
                         request_json: json!({"model": "m", "a": step_index}),
                         response_json: json!({"status": 200}),
+                        span: SpanLink::default(),
                     },
                 )
                 .expect("step");
         }
+    }
+
+    #[test]
+    fn outcomes_are_read_from_every_recorded_shape() {
+        use StepOutcome::{Cancelled, Error, Incomplete, Ok};
+        for (response, outcome) in [
+            (json!({"status": 200, "body": {"error": null}}), Ok),
+            (json!({"result": {"isError": false}}), Ok),
+            (json!({"messages": []}), Ok),
+            (json!({"status": 429, "body": {}}), Error),
+            (json!({"status": 502, "upstream_error": "reset"}), Error),
+            (
+                json!({"status": 200, "body": {"error": {"message": "no"}}}),
+                Error,
+            ),
+            (
+                json!({"status": 200, "events": [{"data": "[DONE]"}, {"data": {"type": "error"}}]}),
+                Error,
+            ),
+            (json!({"error": {"code": -1}}), Error),
+            (json!({"result": {"isError": true}}), Error),
+            (json!({"unanswered": true, "status": 500}), Error),
+            (json!({"unanswered": true}), Incomplete),
+            (
+                json!({"status": 200, "client_disconnected": true}),
+                Incomplete,
+            ),
+            (json!({"proxy_stopped": true}), Incomplete),
+            (json!({"cancelled": true, "reason": "timed out"}), Cancelled),
+        ] {
+            assert_eq!(StepOutcome::of(&response), outcome, "{response}");
+        }
+    }
+
+    #[test]
+    fn steps_belong_to_the_nearest_enclosing_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.trace");
+        write_archive(&path, 0);
+        let mut archive = TraceArchive::open_existing(&path).expect("open");
+        let mut add = |name: &str, span: Option<&str>, parent: Option<&str>| {
+            archive
+                .append_next_step(
+                    "run",
+                    &StepInput {
+                        step_index: 0,
+                        kind: StepKind::ToolCall,
+                        name: name.to_owned(),
+                        model_or_server: "t".to_owned(),
+                        started_at_ms: 0,
+                        duration_ms: 1,
+                        ttft_ms: None,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cost_microdollars: 0,
+                        replayed_from_cassette: false,
+                        request_json: json!({ "name": name }),
+                        response_json: json!({}),
+                        span: SpanLink {
+                            span_id: span.map(str::to_owned),
+                            parent_span_id: parent.map(str::to_owned),
+                        },
+                    },
+                )
+                .expect("step");
+        };
+        add("agent", Some("a"), None);
+        add("direct", Some("d"), Some("a"));
+        add("through an http client", None, Some("h2"));
+        add("lost", Some("l"), Some("nobody"));
+        add("in circles", Some("c"), Some("x"));
+        let links = [("h2", "h1"), ("h1", "a"), ("x", "y"), ("y", "x")]
+            .map(|(span, parent)| (span.to_owned(), parent.to_owned()));
+        archive
+            .resolve_parents("run", &HashMap::from(links))
+            .expect("resolve");
+        let parents: Vec<Option<u32>> = archive.outline_runs().expect("runs")[0]
+            .steps
+            .iter()
+            .map(|step| step.parent_step_index)
+            .collect();
+        assert_eq!(parents, [None, Some(0), Some(0), None, None]);
+        archive.fork_run("run", "fork", 3, 1).expect("fork");
+        assert_eq!(
+            archive.outline_runs().expect("runs")[1].steps[2].parent_step_index,
+            Some(0),
+            "a fork's copies belong to its own copy of the agent"
+        );
+    }
+
+    #[test]
+    fn a_span_for_a_recorded_call_gives_it_its_place_in_the_trace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.trace");
+        write_archive(&path, 1);
+        let mut archive = TraceArchive::open_existing(&path).expect("open");
+        let span = |id: &str| StepInput {
+            step_index: 0,
+            kind: StepKind::LlmCompletion,
+            name: "chat m".to_owned(),
+            model_or_server: "m".to_owned(),
+            started_at_ms: 0,
+            duration_ms: 1,
+            ttft_ms: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_microdollars: 0,
+            replayed_from_cassette: false,
+            request_json: json!({}),
+            response_json: json!({}),
+            span: SpanLink {
+                span_id: Some(id.to_owned()),
+                parent_span_id: Some(format!("above {id}")),
+            },
+        };
+        for id in ["first", "second"] {
+            let kept = archive
+                .append_next_step_unless_recorded("run", &span(id), (0, 0), |_, _| true)
+                .expect("append");
+            assert!(kept.is_none());
+        }
+        assert_eq!(
+            archive.list_steps("run").expect("steps")[0].span,
+            span("first").span,
+            "the first span to match keeps the step"
+        );
     }
 
     #[test]
@@ -2329,14 +2653,23 @@ mod tests {
         Connection::open(&path)
             .and_then(|c| {
                 c.execute_batch(
-                    "UPDATE meta SET value = '1'; DROP TABLE chunks; PRAGMA wal_checkpoint(TRUNCATE);",
+                    "UPDATE meta SET value = '1'; DROP TABLE chunks;
+                     ALTER TABLE steps DROP COLUMN outcome; ALTER TABLE steps DROP COLUMN span_id;
+                     ALTER TABLE steps DROP COLUMN parent_span_id;
+                     PRAGMA wal_checkpoint(TRUNCATE);",
                 )
             })
             .expect("downgrade");
         let before = std::fs::read(&path).expect("read");
         let archive = TraceArchive::open_read_only(&path).expect("open");
         archive.verify_integrity().expect("verifies");
-        assert_eq!(archive.export_runs().expect("export")[0].steps.len(), 1);
+        let step = archive
+            .export_runs()
+            .expect("export")
+            .remove(0)
+            .steps
+            .remove(0);
+        assert_eq!((step.outcome, step.parent_step_index), (None, None));
         drop(archive);
         assert_eq!(std::fs::read(&path).expect("read"), before);
         for suffix in ["-wal", "-shm"] {
@@ -2639,6 +2972,7 @@ mod tests {
                         request_json,
                         // Short, so stored raw.
                         response_json: json!({"ok": true}),
+                        span: SpanLink::default(),
                     },
                 )
                 .expect("step");
@@ -3117,6 +3451,7 @@ mod tests {
                     replayed_from_cassette: false,
                     request_json: json!({"prompt": large_payload}),
                     response_json: json!({"tool": "search_docs", "args": {"q": "sqlite wal"}}),
+                    span: SpanLink::default(),
                 },
             )
             .expect("append step 0");
@@ -3138,6 +3473,7 @@ mod tests {
                     replayed_from_cassette: false,
                     request_json: json!({"method": "tools/call", "params": {"q": "sqlite wal"}}),
                     response_json: json!({"hits": 3}),
+                    span: SpanLink::default(),
                 },
             )
             .expect("append step 1");
@@ -3196,6 +3532,7 @@ mod tests {
             replayed_from_cassette: false,
             request_json: request,
             response_json: serde_json::json!({"result": {}}),
+            span: SpanLink::default(),
         }
     }
 

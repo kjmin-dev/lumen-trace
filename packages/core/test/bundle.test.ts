@@ -108,6 +108,22 @@ describe('parseTraceBundle', () => {
       '$.runs[0].steps[2].responseHash',
     ],
     [
+      'unknown outcome',
+      mutated((b) => {
+        const steps = b.runs[0]?.['steps'] as { [key: string]: unknown }[];
+        if (steps[0]) steps[0]['outcome'] = 'fine';
+      }),
+      '$.runs[0].steps[0].outcome',
+    ],
+    [
+      'step made under one that is not there',
+      mutated((b) => {
+        const steps = b.runs[0]?.['steps'] as { [key: string]: unknown }[];
+        if (steps[1]) steps[1]['parentStepIndex'] = 99;
+      }),
+      '$.runs[0].steps[1].parentStepIndex',
+    ],
+    [
       'steps out of order',
       mutated((b) => {
         const steps = b.runs[0]?.['steps'] as unknown[];

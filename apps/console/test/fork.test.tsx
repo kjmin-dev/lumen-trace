@@ -347,6 +347,42 @@ describe('forking a step live', () => {
     expect(fetched.length).toBe(before);
   });
 
+  it("shows agents' calls under them, how calls ended and when answers arrived", async () => {
+    const [first, , last] = RUN.steps;
+    if (!first || !last) throw new Error('fixture has no steps');
+    const streamed = {
+      status: 200,
+      events: [
+        { ms: 5, data: { choices: [{ delta: { content: 'Look' } }] } },
+        { ms: 90, data: { choices: [{ delta: { content: 'ing' } }] } },
+        { ms: 95, data: '[DONE]' },
+      ],
+    };
+    const agents: TraceRun = {
+      ...RUN,
+      steps: [
+        { ...first, kind: 'subagent_spawn', name: 'triage', modelOrServer: 'agent://triage' },
+        { ...last, stepIndex: 1, parentStepIndex: 0, outcome: 'error', response: streamed },
+      ],
+    };
+    const serve = daemonFetch(true);
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) =>
+      String(input).endsWith('/api/runs')
+        ? Response.json({ format: 'lumen-trace.runs', runs: [outline(agents)] })
+        : serve(input, init),
+    );
+    window.location.hash = '#daemon=http://127.0.0.1:8788&token=t';
+    open();
+    await eventually(() => expect(text()).toContain('triage'));
+    await selectStep(1);
+    await eventually(() => expect(text()).toContain('2 events in 90 ms · longest gap 85 ms'));
+    const rows = [...document.querySelectorAll<HTMLElement>('button')].filter((row) =>
+      row.style.paddingInlineStart.endsWith('rem'),
+    );
+    expect(rows.map((row) => row.style.paddingInlineStart)).toEqual(['0.75rem', '2rem']);
+    expect(rows[1]?.textContent).toContain('error');
+  });
+
   it('says why a payload cannot be shown', async () => {
     vi.stubGlobal('fetch', daemonFetch(true));
     window.location.hash = '#daemon=http://127.0.0.1:8788&token=t';

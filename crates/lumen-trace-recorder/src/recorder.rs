@@ -83,6 +83,11 @@ enum Message {
     Step(Box<Job>),
     /// Work that ends in a step, such as parsing the bodies it is made of.
     Prepare(Box<dyn FnOnce() -> Prepared + Send>),
+    /// A span that is not a step, and the span it was made under.
+    Enclosed {
+        span: String,
+        parent: String,
+    },
     Notice(String),
 }
 
@@ -132,6 +137,12 @@ impl RecorderHandle {
         let _ = self.sender.send(Message::Prepare(Box::new(prepare)));
     }
 
+    /// Notes that the span `span`, which records no step of its own, was made under `parent`: steps made
+    /// under it then belong to `parent`, once the recorder stops.
+    pub fn enclose(&self, span: String, parent: String) {
+        let _ = self.sender.send(Message::Enclosed { span, parent });
+    }
+
     /// Tells the recorder's observer something about the recording.
     pub fn notice(&self, message: impl Into<String>) {
         let _ = self.sender.send(Message::Notice(message.into()));
@@ -177,7 +188,12 @@ struct Writer {
     dirty: bool,
     /// The steps this writer wrote for jobs with a `SameCall` rule.
     written_unless_recorded: HashSet<StepId>,
+    /// Spans that are not steps, and the spans they were made under.
+    enclosing: HashMap<String, String>,
 }
+
+/// Spans remembered for finding the steps' parents. Past this many, steps keep the parents they came with.
+const ENCLOSING_LIMIT: usize = 500_000;
 
 impl Writer {
     /// Writes `job`'s step, or returns the job if the archive cannot take it for now and `may_retry`.
@@ -259,6 +275,11 @@ impl Writer {
                     .min(CHECKPOINT_WHEN_IDLE_FOR)
             });
             match receiver.recv_timeout(wait) {
+                Ok(Message::Enclosed { span, parent }) => {
+                    if self.enclosing.len() < ENCLOSING_LIMIT {
+                        self.enclosing.insert(span, parent);
+                    }
+                }
                 Ok(Message::Notice(text)) => self.observe(RecordOutcome::Notice(&text)),
                 Ok(Message::Prepare(prepare)) => {
                     let Prepared { step, notice } = prepare();
@@ -300,6 +321,11 @@ impl Writer {
         // Every sender is gone: nothing else can arrive, so delayed steps need wait no longer.
         while let Some(job) = delayed.pop() {
             self.write(job, false);
+        }
+        if let Err(err) = self.archive.resolve_parents(&self.run_id, &self.enclosing) {
+            self.observe(RecordOutcome::Notice(&format!(
+                "could not work out which agent made which call: {err}"
+            )));
         }
         self.report.reordered = self
             .archive
@@ -364,6 +390,7 @@ impl Recorder {
             report: RecorderReport::default(),
             dirty: false,
             written_unless_recorded: HashSet::new(),
+            enclosing: HashMap::new(),
         };
         let worker = std::thread::Builder::new()
             .name("lumen-trace-writer".to_owned())
@@ -413,6 +440,8 @@ mod tests {
 
     use serde_json::json;
 
+    use lumen_trace_format::SpanLink;
+
     use super::*;
 
     fn step(name: &str, kind: StepKind, started_at_ms: i64) -> StepInput {
@@ -430,6 +459,7 @@ mod tests {
             replayed_from_cassette: false,
             request_json: json!({ "name": name }),
             response_json: json!({}),
+            span: SpanLink::default(),
         }
     }
 
@@ -582,6 +612,7 @@ mod tests {
             report: RecorderReport::default(),
             dirty: false,
             written_unless_recorded: HashSet::new(),
+            enclosing: HashMap::new(),
         };
         writer
             .archive

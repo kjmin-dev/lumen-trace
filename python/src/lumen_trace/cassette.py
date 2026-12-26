@@ -107,6 +107,13 @@ class ForkSession:
         return self._next_index - 1
 
     def _replay(self, kind: str, model_or_server: str, request: JsonValue) -> TraceStep | None:
+        # Agents' turns enclose calls and are none: they are copied when the replay comes to them.
+        while (
+            self.cursor < min(self._fork_step_index, len(self._parent.steps))
+            and self._parent.steps[self.cursor].kind == "subagent_spawn"
+        ):
+            turn = replace(self._parent.steps[self.cursor], replayed_from_cassette=True)
+            self._steps[self._reserve()] = turn
         index = self.cursor
         if index >= self._fork_step_index:
             return None

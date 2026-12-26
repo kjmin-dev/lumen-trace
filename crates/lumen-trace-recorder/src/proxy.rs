@@ -31,14 +31,14 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::graceful::GracefulShutdown;
-use lumen_trace_format::{StepInput, StepKind};
+use lumen_trace_format::{SpanLink, StepInput, StepKind};
 use lumen_trace_proxy::{SseStreamTap, TokenUsage};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::genai::{self, SpanStep};
-use crate::mcp::{McpSession, lock};
+use crate::mcp::{McpSession, caller_span, lock};
 use crate::otlp;
 use crate::pricing::{PriceTable, PricingOptions};
 use crate::recorder::{Prepared, RecorderHandle, now_ms};
@@ -483,10 +483,13 @@ impl ProxyState {
     /// Queues the steps a batch of spans records.
     fn record_spans(&self, spans: &[otlp::Span]) {
         for span in spans {
-            if !lock(&self.spans).keep(span) {
-                continue;
+            let kept = lock(&self.spans).keep(span);
+            let step = genai::step_for(span, &self.prices.table).filter(|_| kept);
+            if step.is_none() && !span.parent_span_id.is_empty() {
+                self.recorder
+                    .enclose(span.span_id.clone(), span.parent_span_id.clone());
             }
-            if let Some(SpanStep { step, same_call }) = genai::step_for(span, &self.prices.table) {
+            if let Some(SpanStep { step, same_call }) = step {
                 self.recorder
                     .record_unless_recorded(step, same_call, self.otlp_grace);
             }
@@ -501,6 +504,8 @@ pub(crate) struct CallRecord {
     /// The route the call took, recorded with its response so a fork can take it again.
     route: String,
     request: CallRequest,
+    /// The span that made the call, if the agent passes its trace context on.
+    caller: SpanLink,
     started_at_ms: i64,
     clock: Instant,
 }
@@ -548,6 +553,7 @@ impl CallRecord {
             path: path.to_owned(),
             route: route.to_owned(),
             request: CallRequest::Parsed(request),
+            caller: SpanLink::default(),
             started_at_ms: now_ms(),
             clock: Instant::now(),
         }
@@ -708,6 +714,11 @@ async fn handle(state: Arc<ProxyState>, request: Request<Incoming>) -> Response<
                     .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()),
                 limit: state.max_request_bytes,
             },
+            caller: parts
+                .headers
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .map_or_else(SpanLink::default, caller_span),
             // The call began when its head arrived, before its body was read.
             started_at_ms,
             clock,
@@ -1310,12 +1321,14 @@ impl Capture {
         let mut response = status_of(status);
         let (ttft_ms, usage) = match self.body {
             CapturedBody::Stream(tap) => {
+                let started_at_ms = self.call.started_at_ms;
                 let done = (*tap).finish(now_ms());
                 response.insert("text".to_owned(), Value::from(done.assembled_text));
                 let events = done
                     .events
                     .into_iter()
-                    .map(|event| {
+                    .zip(done.event_times_ms)
+                    .map(|(event, arrived_ms)| {
                         let mut entry = Map::new();
                         if let Some(name) = event.event {
                             entry.insert("event".to_owned(), Value::from(name));
@@ -1323,6 +1336,7 @@ impl Capture {
                         let data = serde_json::from_str::<Value>(&event.data)
                             .unwrap_or(Value::String(event.data));
                         entry.insert("data".to_owned(), data);
+                        entry.insert("ms".to_owned(), Value::from(arrived_ms - started_at_ms));
                         Value::Object(entry)
                     })
                     .collect();
@@ -1407,6 +1421,7 @@ impl CallRecord {
             replayed_from_cassette: false,
             request_json: request,
             response_json: Value::Object(response),
+            span: self.caller,
         };
         Ok(Some(PricedStep {
             step,
