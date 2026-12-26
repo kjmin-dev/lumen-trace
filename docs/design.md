@@ -179,6 +179,8 @@ One call is often seen twice: the proxy records an LLM call its SDK also reports
 | `GET /api/payloads/{sha256}` | one payload, verified against its digest                                                                                               |
 | `POST /api/forks`            | `{parentRunId, forkStepIndex, cassetteKey, route, request}`; `201` with the recorded fork as `{run}`, listed as `/api/runs` lists it   |
 
+A binary built with the console in it (`mise run build`, and releases) also serves the console's files at `/`, so the printed link needs nothing else running. `build.rs` of the CLI crate embeds them from `LUMEN_TRACE_CONSOLE_DIST`; without it the build needs no Node and the link points to the development server. The files hold nothing of the archive and need no token. They carry a content security policy: archives hold text from anywhere, and if a flaw in the console let some into the page, it could neither run nor be sent anywhere but to daemons on this machine.
+
 Errors are `{error: {type, message}}`. The console fetches the payloads of the steps it shows, keeps the last 64, and asks for none twice while they are kept, so opening an archive costs its outline, not every prompt in it.
 
 **One step runs live.** Forking at `N` copies steps `0..N` from the cassette, sends the edited request as step `N` and stops there. What an agent would do next depends on code the archive does not hold, so continuing past `N` takes the agent itself, through `ForkSession`. Only model calls the proxy recorded can be run: their step name holds the API path (`POST /v1/messages`). MCP and tool steps have side effects and no server to ask, and calls known only from spans have no wire request.

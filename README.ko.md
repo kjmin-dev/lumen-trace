@@ -109,6 +109,8 @@ pnpm dev:console
 OPENAI_API_KEY=sk-... lumen-trace serve session.trace
 ```
 
+릴리스 빌드에는 콘솔이 바이너리에 들어 있어(`mise run build`로 직접 만들 수 있습니다) 데몬이 출력한 링크를 바로 열면 되고, `pnpm dev:console`은 필요 없습니다.
+
 모델 호출 스텝을 고르고 **Edit and fork**를 누른 뒤 시스템 프롬프트, 도구, 요청을 고쳐 실행합니다. 앞 스텝은 카세트에서 재생하고 수정한 스텝만 공급자에게 보내며, 비용·토큰·지연 시간·도구 인자·응답 텍스트를 원본과 나란히 비교해 보여 줍니다. 분기는 아카이브에 별도 run으로 저장됩니다.
 
 키는 `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`(또는 `GOOGLE_API_KEY`)에서 읽어 해당 공급자에게만 보내고 기록하지 않습니다. `--route NAME=URL`로 업스트림을 추가하고, `--api-key-env NAME=VARIABLE`로 그 키의 환경 변수를 지정하며, `--header NAME=HEADER:VALUE`로 `anthropic-beta`처럼 기록에 남지 않는 헤더를 보낼 수 있습니다. 출력된 링크에는 접근 토큰이 들어 있으므로 데몬이 실행되는 동안 비밀번호처럼 다루세요.

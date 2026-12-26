@@ -117,6 +117,8 @@ pnpm dev:console
 OPENAI_API_KEY=sk-... lumen-trace serve session.trace
 ```
 
+Release builds carry the console in the binary (`mise run build` makes one): there the link opens it from the daemon itself, and `pnpm dev:console` is not needed.
+
 Select a model call, choose **Edit and fork**, change its system prompt, tools or request, and run it. The steps before it replay from the cassette, the edited step goes to the provider, and the console compares the two answers: cost, tokens, latency, tool arguments and text. The fork is saved in the archive as a run of its own.
 
 Keys are read from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` and `GEMINI_API_KEY` (or `GOOGLE_API_KEY`); they are sent only to their provider and never recorded. `--route NAME=URL` adds an upstream, `--api-key-env NAME=VARIABLE` names its key, and `--header NAME=HEADER:VALUE` sends a header the recording left out, such as `anthropic-beta`. The printed link carries an access token: treat it like a password while the daemon runs.
