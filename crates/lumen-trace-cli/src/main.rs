@@ -281,7 +281,7 @@ fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
             Ok(())
         }
         Command::Inspect { archive, json } => {
-            let store = TraceArchive::open(&archive)?;
+            let store = TraceArchive::open_read_only(&archive)?;
             let summaries = store.summarize_runs()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&summaries)?);
@@ -313,7 +313,7 @@ fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
             Ok(())
         }
         Command::Verify { archive } => {
-            let store = TraceArchive::open(&archive)?;
+            let store = TraceArchive::open_read_only(&archive)?;
             let report = store.verify_integrity()?;
             println!(
                 "Verified {} content-addressed blobs ({} bytes) and {} step references in {}",
@@ -325,7 +325,7 @@ fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
             Ok(())
         }
         Command::Export { archive, output } => {
-            let store = TraceArchive::open(&archive)?;
+            let store = TraceArchive::open_read_only(&archive)?;
             let bundle = TraceBundle {
                 format: BUNDLE_FORMAT,
                 version: BUNDLE_VERSION,
@@ -352,7 +352,7 @@ fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
             new_run,
             from_step,
         } => {
-            let mut store = TraceArchive::open(&archive)?;
+            let mut store = TraceArchive::open_existing(&archive)?;
             let copied = store.fork_run(&parent_run, &new_run, from_step, now_ms())?;
             println!(
                 "Forked `{parent_run}` -> `{new_run}` ({copied} steps replayed from cassette)"
@@ -373,7 +373,11 @@ fn step_logger(tool: &'static str, verbose: bool) -> RecordObserver {
             step.name, step.model_or_server
         ),
         RecordOutcome::Written(_) | RecordOutcome::Duplicate(_) => {}
+        RecordOutcome::Retrying(err) => {
+            eprintln!("{tool}: could not record a step yet, will try again: {err}");
+        }
         RecordOutcome::Failed(err) => eprintln!("{tool}: failed to record a step: {err}"),
+        RecordOutcome::Notice(text) => eprintln!("{tool}: {text}"),
     })
 }
 
@@ -446,11 +450,7 @@ fn run_serve(
     price_file: Option<&Path>,
     console_url: &str,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    // Opening would create it, and an empty archive has nothing to fork.
-    if !archive.is_file() {
-        return Err(format!("no archive at {}", archive.display()).into());
-    }
-    let store = TraceArchive::open(archive)?;
+    let store = TraceArchive::open_existing(archive)?;
     let token = daemon::new_token()?;
     let name = archive.file_name().unwrap_or(archive.as_os_str());
     let config = DaemonConfig {
@@ -484,7 +484,11 @@ fn run_serve(
             console_url.split('#').next().unwrap_or_default(),
             config.token
         );
-        daemon::serve(listener, store, config, shutdown_signal()).await
+        let (stop, stop_now) = shutdown_signals();
+        tokio::select! {
+            served = daemon::serve(listener, store, config, stop) => served,
+            () = stop_now => Ok(()),
+        }
     })?;
     eprintln!("lumen-trace serve stopped");
     Ok(ExitCode::SUCCESS)
@@ -498,6 +502,10 @@ fn run_proxy(
 ) -> Result<ExitCode, Box<dyn Error>> {
     let prices = price_table(price_file)?;
     let run = target.run();
+    // Before the archive, so that a port already in use does not leave an empty run in it.
+    let listener = std::net::TcpListener::bind(listen)
+        .map_err(|err| format!("could not listen on {listen}: {err}"))?;
+    listener.set_nonblocking(true)?;
     let recorder = Recorder::open(&target.archive, &run, Some(step_logger("proxy", true)))?;
     let mut routes = proxy::default_routes();
     for route in extra_routes {
@@ -508,7 +516,7 @@ fn run_proxy(
         .build()?;
     let handle = recorder.handle();
     runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind(listen).await?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
         let base = format!("http://{}", listener.local_addr()?);
         eprintln!("lumen-trace proxy listening on {base}");
         eprintln!(
@@ -539,9 +547,20 @@ fn run_proxy(
             prices: std::sync::Arc::new(prices),
             ..ProxyConfig::default()
         };
-        proxy::serve(listener, config, handle, shutdown_signal()).await
+        let (stop, stop_now) = shutdown_signals();
+        let stop = async {
+            stop.await;
+            eprintln!(
+                "lumen-trace proxy: finishing calls in flight (interrupt again to cut them off)"
+            );
+        };
+        tokio::select! {
+            served = proxy::serve(listener, config, handle, stop) => served,
+            () = stop_now => Ok(()),
+        }
     })?;
-    // Calls still streaming after the drain timeout are cut off here, releasing their recorder handles.
+    // Calls still open after the drain timeout or a second signal are cut off here and recorded so,
+    // releasing their recorder handles.
     drop(runtime);
     match recorder.close(WRITER_DRAIN) {
         Some(report) => eprintln!(
@@ -553,6 +572,24 @@ fn run_proxy(
         None => eprintln!("lumen-trace proxy stopped before every step was written"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Two futures: one that resolves at the first Ctrl-C (or SIGTERM, where there is one), and one at the
+/// second.
+fn shutdown_signals() -> (impl Future<Output = ()>, impl Future<Output = ()>) {
+    let (sender, first) = tokio::sync::watch::channel(0_u32);
+    let second = first.clone();
+    tokio::spawn(async move {
+        loop {
+            shutdown_signal().await;
+            sender.send_modify(|count| *count += 1);
+        }
+    });
+    (reaches(first, 1), reaches(second, 2))
+}
+
+async fn reaches(mut count: tokio::sync::watch::Receiver<u32>, wanted: u32) {
+    let _ = count.wait_for(|count| *count >= wanted).await;
 }
 
 /// Resolves on Ctrl-C, or on SIGTERM where there is one.

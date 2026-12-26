@@ -239,6 +239,10 @@ function streamedToolCalls(events: readonly JsonValue[]): ToolCall[] {
 function errorOf(response: JsonValue): string | null {
   const upstream = field(response, 'upstream_error');
   if (typeof upstream === 'string') return upstream;
+  // Without a status the response never began: the agent (or its SDK's timeout) gave up on it.
+  if (field(response, 'client_disconnected') === true && field(response, 'status') === undefined) {
+    return 'the client disconnected before the provider answered';
+  }
   const events = list(field(response, 'events')).map((event) => field(event, 'data'));
   for (const source of [field(response, 'body'), ...events]) {
     const error = field(source, 'error');

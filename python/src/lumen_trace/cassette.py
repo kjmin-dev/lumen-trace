@@ -11,6 +11,7 @@ and every value do.
 
 from __future__ import annotations
 
+import heapq
 import inspect
 import time
 from collections import defaultdict, deque
@@ -70,7 +71,10 @@ LiveExecutor = Callable[[int, str, str, str, JsonValue], "LiveResult | Awaitable
 
 class ForkSession:
     """Replays ``parent_run``'s steps before ``fork_step_index`` from its cassette and runs every later
-    step through ``live_executor(step_index, kind, name, model_or_server, request)``."""
+    step through ``live_executor(step_index, kind, name, model_or_server, request)``.
+
+    Steps may run concurrently (``asyncio.gather`` over ``aexecute_step``): each takes its index when it
+    starts, not when it finishes. A live step that fails gives its index back to the next one."""
 
     def __init__(
         self,
@@ -84,12 +88,23 @@ class ForkSession:
         self._new_run_id = new_run_id
         self._fork_step_index = fork_step_index
         self._live = live_executor
-        self._steps: list[TraceStep] = []
+        # By step index; a live step still running, or one that failed, has no entry.
+        self._steps: dict[int, TraceStep] = {}
+        self._next_index = 0
+        # Indexes below ``_next_index`` whose live step failed: a heap.
+        self._released: list[int] = []
         self._clock_ms = now_ms if now_ms is not None else int(time.time() * 1000)
 
     @property
     def cursor(self) -> int:
-        return len(self._steps)
+        """The index the next step gets."""
+        return self._released[0] if self._released else self._next_index
+
+    def _reserve(self) -> int:
+        if self._released:
+            return heapq.heappop(self._released)
+        self._next_index += 1
+        return self._next_index - 1
 
     def _replay(self, kind: str, model_or_server: str, request: JsonValue) -> TraceStep | None:
         index = self.cursor
@@ -120,16 +135,23 @@ class ForkSession:
             cost_microdollars=0,
             replayed_from_cassette=True,
         )
-        self._steps.append(replayed)
+        self._steps[self._reserve()] = replayed
         return replayed
 
     def _record_live(
-        self, kind: str, name: str, model_or_server: str, request: JsonValue, live: LiveResult
+        self,
+        index: int,
+        started: int,
+        kind: str,
+        name: str,
+        model_or_server: str,
+        request: JsonValue,
+        live: LiveResult,
     ) -> TraceStep:
-        started = self._clock_ms
-        self._clock_ms += live.duration_ms
+        # Steps that ran concurrently started together: the clock moves on by the longest, not the sum.
+        self._clock_ms = max(self._clock_ms, started + live.duration_ms)
         step = TraceStep(
-            step_index=self.cursor,
+            step_index=index,
             kind=kind,
             name=name,
             model_or_server=model_or_server,
@@ -144,7 +166,7 @@ class ForkSession:
             request=request,
             response=live.response,
         )
-        self._steps.append(step)
+        self._steps[index] = step
         return step
 
     def execute_step(
@@ -154,12 +176,19 @@ class ForkSession:
         replayed = self._replay(kind, model_or_server, request)
         if replayed is not None:
             return replayed
-        live = self._live(self.cursor, kind, name, model_or_server, request)
-        if inspect.isawaitable(live):
-            if inspect.iscoroutine(live):
-                live.close()
-            raise TypeError("the live executor is async: use `await session.aexecute_step(...)`")
-        return self._record_live(kind, name, model_or_server, request, live)
+        index, started = self._reserve(), self._clock_ms
+        try:
+            live = self._live(index, kind, name, model_or_server, request)
+            if inspect.isawaitable(live):
+                if inspect.iscoroutine(live):
+                    live.close()
+                raise TypeError(
+                    "the live executor is async: use `await session.aexecute_step(...)`"
+                )
+        except BaseException:
+            heapq.heappush(self._released, index)
+            raise
+        return self._record_live(index, started, kind, name, model_or_server, request, live)
 
     async def aexecute_step(
         self, kind: str, name: str, model_or_server: str, request: JsonValue
@@ -168,19 +197,30 @@ class ForkSession:
         replayed = self._replay(kind, model_or_server, request)
         if replayed is not None:
             return replayed
-        live = self._live(self.cursor, kind, name, model_or_server, request)
-        if inspect.isawaitable(live):
-            live = await live
-        return self._record_live(kind, name, model_or_server, request, live)
+        index, started = self._reserve(), self._clock_ms
+        try:
+            live = self._live(index, kind, name, model_or_server, request)
+            if inspect.isawaitable(live):
+                live = await live
+        except BaseException:  # A cancelled step gives its index back too.
+            heapq.heappush(self._released, index)
+            raise
+        return self._record_live(index, started, kind, name, model_or_server, request, live)
 
     def to_run(self) -> TraceRun:
+        """The run so far. Steps that failed or are still running are left out, and those after them move
+        up."""
+        steps = tuple(
+            replace(self._steps[index], step_index=position)
+            for position, index in enumerate(sorted(self._steps))
+        )
         return TraceRun(
             run_id=self._new_run_id,
             agent_name=self._parent.agent_name,
-            created_at_ms=self._steps[0].started_at_ms if self._steps else self._clock_ms,
+            created_at_ms=steps[0].started_at_ms if steps else self._clock_ms,
             parent_run_id=self._parent.run_id,
             fork_step_index=self._fork_step_index,
-            steps=tuple(self._steps),
+            steps=steps,
         )
 
 

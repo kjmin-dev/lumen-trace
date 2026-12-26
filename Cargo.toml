@@ -26,9 +26,11 @@ hyper-util = { version = "0.1.21", features = ["tokio", "server-graceful"] }
 nix = { version = "0.32.0", default-features = false, features = ["signal"] }
 prost = "0.14.6"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
-rusqlite = { version = "0.38.0", features = ["bundled"] }
+rusqlite = { version = "0.38.0", features = ["backup", "bundled"] }
+ruzstd = "0.9.1"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+# `preserve_order`: a recorded request keeps the key order it was sent with, so a fork sends the same bytes.
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.11.3"
 signal-hook = "0.4.6"
 tempfile = "3.27.0"

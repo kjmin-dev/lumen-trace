@@ -94,7 +94,8 @@ impl Span {
     }
 }
 
-/// Undoes `Content-Encoding`: `gzip` or none. The inflated body may be at most `limit` bytes.
+/// Undoes `Content-Encoding`: `gzip`, `deflate`, `zstd` or none. The inflated body may be at most `limit`
+/// bytes.
 pub fn decode_content_encoding(
     encoding: Option<&str>,
     body: &[u8],
@@ -102,18 +103,27 @@ pub fn decode_content_encoding(
 ) -> Result<Vec<u8>, String> {
     match encoding.map(str::trim) {
         None | Some("" | "identity") => Ok(body.to_vec()),
-        Some(e) if e.eq_ignore_ascii_case("gzip") => {
+        Some(encoding) => {
+            let encoding = encoding.to_ascii_lowercase();
+            let decoder: Box<dyn std::io::Read + '_> = match encoding.as_str() {
+                "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(body)),
+                "deflate" => Box::new(flate2::read::ZlibDecoder::new(body)),
+                "zstd" => Box::new(
+                    ruzstd::decoding::StreamingDecoder::new(body)
+                        .map_err(|err| format!("the zstd body is corrupt: {err}"))?,
+                ),
+                other => return Err(format!("unsupported Content-Encoding `{other}`")),
+            };
             let mut inflated = Vec::new();
-            flate2::read::GzDecoder::new(body)
+            decoder
                 .take(limit as u64 + 1)
                 .read_to_end(&mut inflated)
-                .map_err(|err| format!("the gzip body is corrupt: {err}"))?;
+                .map_err(|err| format!("the {encoding} body is corrupt: {err}"))?;
             if inflated.len() > limit {
                 return Err(format!("the inflated body exceeds {limit} bytes"));
             }
             Ok(inflated)
         }
-        Some(other) => Err(format!("unsupported Content-Encoding `{other}`")),
     }
 }
 

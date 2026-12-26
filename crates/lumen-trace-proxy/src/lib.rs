@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -252,7 +253,7 @@ impl EventAssembler {
             line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
         }
         let (line, outcome) = match std::str::from_utf8(line) {
-            Ok(text) => (std::borrow::Cow::Borrowed(text), Ok(())),
+            Ok(text) => (Cow::Borrowed(text), Ok(())),
             Err(err) => (String::from_utf8_lossy(line), Err(WiretapError::Utf8(err))),
         };
         if line.is_empty() {
@@ -285,15 +286,16 @@ impl EventAssembler {
             && let Ok(json) = serde_json::from_str::<Value>(&data)
         {
             self.usage.merge(TokenUsage::from_json(&json));
-            if let Some(delta) = extract_token_delta(&json).filter(|delta| !delta.is_empty()) {
-                if self.first_token_at_ms.is_none() {
-                    self.first_token_at_ms = Some(now_ms);
-                }
-                self.assembled.push_str(delta);
+            let text = text_delta(&json);
+            if self.first_token_at_ms.is_none() && (!text.is_empty() || generates_output(&json)) {
+                self.first_token_at_ms = Some(now_ms);
+            }
+            if !text.is_empty() {
+                self.assembled.push_str(&text);
                 self.frames.push(TokenDeltaFrame {
                     index: self.frames.len() as u32,
                     timestamp_ms: now_ms,
-                    text: delta.to_owned(),
+                    text: text.into_owned(),
                 });
             }
         }
@@ -301,8 +303,17 @@ impl EventAssembler {
     }
 }
 
-/// The generated text one stream event carries, if any.
-fn extract_token_delta(json: &Value) -> Option<&str> {
+/// The answer text one stream event carries, or an empty string. Reasoning is not part of the answer.
+fn text_delta(json: &Value) -> Cow<'_, str> {
+    // Gemini streamGenerateContent?alt=sse: an event may carry several parts, and thoughts among them.
+    if let Some(parts) = gemini_parts(json) {
+        let mut texts = parts
+            .iter()
+            .filter(|part| part.get("thought").and_then(Value::as_bool) != Some(true))
+            .filter_map(|part| part.get("text").and_then(Value::as_str));
+        let first = texts.next().unwrap_or_default();
+        return texts.fold(Cow::Borrowed(first), |text, more| text + more);
+    }
     let text = json
         // OpenAI / OpenRouter / Gemini OpenAI-compatible chat.completion.chunk
         .pointer("/choices/0/delta/content")
@@ -315,10 +326,67 @@ fn extract_token_delta(json: &Value) -> Option<&str> {
             (json.get("type").and_then(Value::as_str) == Some("response.output_text.delta"))
                 .then(|| json.get("delta"))
                 .flatten()
-        })
-        // Gemini streamGenerateContent?alt=sse
-        .or_else(|| json.pointer("/candidates/0/content/parts/0/text"))?;
-    text.as_str()
+        });
+    Cow::Borrowed(text.and_then(Value::as_str).unwrap_or_default())
+}
+
+fn gemini_parts(json: &Value) -> Option<&Vec<Value>> {
+    json.pointer("/candidates/0/content/parts")?.as_array()
+}
+
+/// Whether an event carries something the model generated other than answer text: a tool call or its
+/// arguments, reasoning, a refusal or audio. The first such event is the first token of an answer that
+/// starts with (or is nothing but) a tool call.
+fn generates_output(json: &Value) -> bool {
+    let filled = |value: Option<&Value>| match value {
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(fields)) => !fields.is_empty(),
+        _ => false,
+    };
+    let any = |object: &Value, keys: &[&str]| keys.iter().any(|key| filled(object.get(key)));
+    // OpenAI chat and the APIs modelled on it.
+    if let Some(delta) = json.pointer("/choices/0/delta") {
+        return any(
+            delta,
+            &[
+                "tool_calls",
+                "function_call",
+                "reasoning",
+                "reasoning_content",
+                "reasoning_details",
+                "refusal",
+                "audio",
+            ],
+        );
+    }
+    if let Some(parts) = gemini_parts(json) {
+        return parts
+            .iter()
+            .filter_map(Value::as_object)
+            .flatten()
+            .any(|(key, value)| key != "thought" && filled(Some(value)));
+    }
+    let nested = |object: &str, key: &str| json.get(object).and_then(|o| o.get(key)?.as_str());
+    match json.get("type").and_then(Value::as_str) {
+        // Anthropic names the tool when the block opens, before any of its input.
+        Some("content_block_start") => {
+            nested("content_block", "type").is_some_and(|kind| kind.ends_with("tool_use"))
+        }
+        Some("content_block_delta") => json
+            .get("delta")
+            .is_some_and(|delta| any(delta, &["thinking", "partial_json", "signature"])),
+        // OpenAI Responses names the function when the item is added, then streams `….delta` events.
+        Some("response.output_item.added") => {
+            nested("item", "type").is_some_and(|kind| kind.ends_with("_call"))
+        }
+        Some(kind) => {
+            kind.starts_with("response.")
+                && kind.strip_suffix(".delta").is_some()
+                && filled(json.get("delta"))
+        }
+        None => false,
+    }
 }
 
 /// Which side of an MCP session sent the request a span answers.
@@ -340,6 +408,8 @@ pub struct CompletedMcpSpan {
     pub started_at_ms: i64,
     pub duration_ms: u32,
     pub is_error: bool,
+    /// The side that sent the request gave up on it; `response` is its `notifications/cancelled`.
+    pub cancelled: bool,
     pub request: Value,
     pub response: Value,
 }
@@ -349,6 +419,39 @@ struct PendingRpc {
     method: String,
     started_at_ms: i64,
     request: Value,
+}
+
+impl PendingRpc {
+    fn unanswered(self, initiator: RpcInitiator) -> UnansweredMcpRequest {
+        UnansweredMcpRequest {
+            rpc_id: self.rpc_id,
+            initiator,
+            method: self.method,
+            started_at_ms: self.started_at_ms,
+            request: self.request,
+        }
+    }
+
+    /// The span `response`, observed at `timestamp_ms`, completes.
+    fn completed(
+        self,
+        initiator: RpcInitiator,
+        timestamp_ms: i64,
+        cancelled: bool,
+        response: Value,
+    ) -> CompletedMcpSpan {
+        CompletedMcpSpan {
+            rpc_id: self.rpc_id,
+            initiator,
+            method: self.method,
+            started_at_ms: self.started_at_ms,
+            duration_ms: timestamp_ms.saturating_sub(self.started_at_ms) as u32,
+            is_error: response.get("error").is_some(),
+            cancelled,
+            request: self.request,
+            response,
+        }
+    }
 }
 
 /// A request that was still waiting for its answer when the session ended.
@@ -407,19 +510,31 @@ impl McpTap {
         ]
         .into_iter()
         .flat_map(|(initiator, pending)| {
-            pending.into_values().map(move |rpc| UnansweredMcpRequest {
-                rpc_id: rpc.rpc_id,
-                initiator,
-                method: rpc.method,
-                started_at_ms: rpc.started_at_ms,
-                request: rpc.request,
-            })
+            pending
+                .into_values()
+                .map(move |rpc| rpc.unanswered(initiator))
         })
         .collect();
         unanswered.sort_by(|a, b| {
             (a.started_at_ms, a.rpc_id.to_string()).cmp(&(b.started_at_ms, b.rpc_id.to_string()))
         });
         unanswered
+    }
+
+    /// Removes and returns the requests among the client's message (or batch) `raw_json` that are still
+    /// waiting for an answer: what a failed exchange leaves behind.
+    pub fn take_requests_of(&mut self, raw_json: &str) -> Vec<UnansweredMcpRequest> {
+        let messages = match serde_json::from_str::<Value>(raw_json) {
+            Ok(Value::Array(batch)) => batch,
+            Ok(message) => vec![message],
+            Err(_) => return Vec::new(),
+        };
+        messages
+            .iter()
+            .filter(|message| message.get("method").is_some())
+            .filter_map(|message| self.from_client.remove(&id_key(message.get("id")?)))
+            .map(|rpc| rpc.unanswered(RpcInitiator::Client))
+            .collect()
     }
 
     fn observe(
@@ -466,25 +581,20 @@ impl McpTap {
             }
             (Some("notifications/cancelled"), None) => {
                 // The sender gives up on one of its own requests; any late reply is to be ignored.
-                if let Some(request_id) = message.pointer("/params/requestId") {
-                    sent_by_sender.remove(&id_key(request_id));
+                if let Some(request) = message
+                    .pointer("/params/requestId")
+                    .and_then(|id| sent_by_sender.remove(&id_key(id)))
+                {
+                    spans.push(request.completed(sender, timestamp_ms, true, message));
                 }
             }
             (None, Some(id)) => {
                 if let Some(request) = sent_by_peer.remove(&id_key(&id)) {
-                    spans.push(CompletedMcpSpan {
-                        rpc_id: id,
-                        initiator: match sender {
-                            RpcInitiator::Client => RpcInitiator::Server,
-                            RpcInitiator::Server => RpcInitiator::Client,
-                        },
-                        method: request.method,
-                        started_at_ms: request.started_at_ms,
-                        duration_ms: timestamp_ms.saturating_sub(request.started_at_ms) as u32,
-                        is_error: message.get("error").is_some(),
-                        request: request.request,
-                        response: message,
-                    });
+                    let initiator = match sender {
+                        RpcInitiator::Client => RpcInitiator::Server,
+                        RpcInitiator::Server => RpcInitiator::Client,
+                    };
+                    spans.push(request.completed(initiator, timestamp_ms, false, message));
                 }
             }
             // Notifications, and replies to nothing in flight.
@@ -1013,6 +1123,89 @@ mod tests {
         assert_eq!(done.usage.input_tokens, Some(4));
     }
 
+    /// Agents answer most turns with a tool call and no text, or reason first: the first token is whatever
+    /// the model generates first, and only the answer is text.
+    #[test]
+    fn first_token_is_the_first_generated_output_of_any_kind() {
+        let cases: &[(&str, &[&str], u32, &str)] = &[
+            (
+                "anthropic tool call",
+                &[
+                    r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#,
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"read"}}"#,
+                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
+                ],
+                2,
+                "",
+            ),
+            (
+                "anthropic thinking, then text",
+                &[
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}"#,
+                    r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hi"}}"#,
+                ],
+                2,
+                "Hi",
+            ),
+            (
+                "openai chat tool call",
+                &[
+                    r#"{"choices":[{"delta":{"role":"assistant","content":null}}]}"#,
+                    r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":""}}]}}]}"#,
+                ],
+                2,
+                "",
+            ),
+            (
+                "openrouter reasoning",
+                &[
+                    r#"{"choices":[{"delta":{"content":"","reasoning":"hm"}}]}"#,
+                    r#"{"choices":[{"delta":{"content":"Hi"}}]}"#,
+                ],
+                1,
+                "Hi",
+            ),
+            (
+                "openai responses function call",
+                &[
+                    r#"{"type":"response.created","response":{}}"#,
+                    r#"{"type":"response.output_item.added","item":{"type":"reasoning","summary":[]}}"#,
+                    r#"{"type":"response.output_item.added","item":{"type":"function_call","name":"read"}}"#,
+                    r#"{"type":"response.function_call_arguments.delta","delta":"{}"}"#,
+                ],
+                3,
+                "",
+            ),
+            (
+                "gemini thoughts and several parts",
+                &[
+                    r#"{"candidates":[{"content":{"parts":[{"text":"secret thought","thought":true}]}}]}"#,
+                    r#"{"candidates":[{"content":{"parts":[{"text":"a "},{"text":"b"},{"functionCall":{"name":"f"}}]}}]}"#,
+                ],
+                1,
+                "a b",
+            ),
+            (
+                "gemini function call",
+                &[
+                    r#"{"candidates":[{"content":{"parts":[{"text":""}]}}]}"#,
+                    r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"f"}}]}}]}"#,
+                ],
+                2,
+                "",
+            ),
+        ];
+        for (name, events, ttft_ms, text) in cases {
+            let reads: Vec<String> = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+            let done = capture(&reads.iter().map(String::as_bytes).collect::<Vec<_>>());
+            assert_eq!(done.ttft_ms, Some(*ttft_ms), "{name}");
+            assert_eq!(done.assembled_text, *text, "{name}");
+        }
+        let idle = capture(&[b"data: {\"type\":\"ping\"}\n\n", b"data: [DONE]\n\n"]);
+        assert_eq!(idle.ttft_ms, None);
+    }
+
     #[test]
     fn sse_tap_ignores_empty_role_preamble_when_stamping_ttft() {
         let mut tap = SseStreamTap::new(0);
@@ -1212,6 +1405,25 @@ mod tests {
     }
 
     #[test]
+    fn requests_of_a_failed_exchange_are_handed_back() {
+        let mut tap = McpTap::new();
+        let batch = r#"[{"id":1,"method":"tools/call"},{"id":2,"method":"tools/list"},{"method":"notifications/initialized"},{"id":9,"result":{}}]"#;
+        tap.observe_client_message(batch, 10).expect("batch");
+        tap.observe_client_message(r#"{"id":3,"method":"ping"}"#, 11)
+            .expect("another exchange");
+        tap.observe_server_message(r#"{"id":2,"result":{}}"#, 12)
+            .expect("answer");
+        let left: Vec<String> = tap
+            .take_requests_of(batch)
+            .into_iter()
+            .map(|request| request.method)
+            .collect();
+        assert_eq!(left, ["tools/call"]);
+        assert_eq!(tap.in_flight_count(), 1, "the other exchange still waits");
+        assert_eq!(tap.take_requests_of("not json"), Vec::new());
+    }
+
+    #[test]
     fn mcp_tap_keeps_string_and_number_ids_apart() {
         let mut tap = McpTap::new();
         tap.observe_client_message(r#"{"jsonrpc":"2.0","id":1,"method":"a"}"#, 0)
@@ -1248,11 +1460,19 @@ mod tests {
         assert_eq!(spans[0].method, "sampling/createMessage");
         assert_eq!(spans[0].duration_ms, 30);
 
-        tap.observe_client_message(
-            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#,
-            45,
-        )
-        .expect("cancel");
+        let cancelled = tap
+            .observe_client_message(
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":"timed out"}}"#,
+                45,
+            )
+            .expect("cancel")
+            .remove(0);
+        assert!(cancelled.cancelled && !cancelled.is_error);
+        assert_eq!(
+            (cancelled.initiator, cancelled.duration_ms),
+            (RpcInitiator::Client, 45)
+        );
+        assert_eq!(cancelled.response["params"]["reason"], "timed out");
         let spans = tap
             .observe_server_message(
                 r#"[{"jsonrpc":"2.0","id":1,"result":{}},{"jsonrpc":"2.0","id":2,"result":{}}]"#,

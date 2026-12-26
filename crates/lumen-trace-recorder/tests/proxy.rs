@@ -63,6 +63,7 @@ fn slow_provider(events: usize) -> (SocketAddr, mpsc::Receiver<usize>) {
 struct Harness {
     addr: SocketAddr,
     steps: mpsc::Receiver<StoredStep>,
+    notices: mpsc::Receiver<String>,
     _dir: tempfile::TempDir,
     archive: std::path::PathBuf,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
@@ -75,6 +76,7 @@ impl Harness {
         let dir = tempfile::tempdir().expect("tempdir");
         let archive = dir.path().join("proxy.trace");
         let (observed, steps) = mpsc::channel();
+        let (noticed, notices) = mpsc::channel();
         let recorder = Recorder::open(
             &archive,
             &RunMetadata {
@@ -84,10 +86,14 @@ impl Harness {
                 parent_run_id: None,
                 fork_step_index: None,
             },
-            Some(Box::new(move |outcome| {
-                if let RecordOutcome::Written(step) = outcome {
+            Some(Box::new(move |outcome| match outcome {
+                RecordOutcome::Written(step) => {
                     let _ = observed.send(step.clone());
                 }
+                RecordOutcome::Notice(text) => {
+                    let _ = noticed.send(text.to_owned());
+                }
+                _ => {}
             })),
         )
         .expect("recorder");
@@ -113,6 +119,7 @@ impl Harness {
         Self {
             addr,
             steps,
+            notices,
             _dir: dir,
             archive,
             shutdown: Some(shutdown),
@@ -243,6 +250,28 @@ fn oversized_requests_are_refused_before_reaching_the_upstream() {
     assert_eq!(archive.summarize_runs().expect("runs")[0].step_count, 0);
 }
 
+/// A server that closes a connection with unread bytes resets it, and the client may never see the answer.
+#[test]
+fn refusals_reach_clients_that_are_still_sending() {
+    let harness = Harness::start(
+        vec![Route::new("openai", "http://127.0.0.1:9").expect("route")],
+        1 << 20,
+    );
+    let body = vec![b'x'; 200_000];
+    for _ in 0..40 {
+        for (path, expected) in [("/nowhere/v1/messages", 404), ("/v1/traces", 415)] {
+            let (status, _, answer) =
+                harness.exchange("POST", path, &[("content-type", "text/plain")], &body);
+            assert_eq!(status, expected);
+            assert!(!answer.is_empty(), "{path}");
+        }
+    }
+    assert_eq!(
+        harness.stop().summarize_runs().expect("runs")[0].step_count,
+        0
+    );
+}
+
 /// Reads an HTTP/1.1 response written with `connection: close`, de-chunking the body.
 fn read_response(reader: &mut impl BufRead) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let mut status = String::new();
@@ -357,6 +386,303 @@ fn http_response(status: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> 
     }
     let _ = write!(response, "content-length: {}\r\n\r\n{body}", body.len());
     response.into_bytes()
+}
+
+/// The responses recorded for `requests`, each posted to a provider that answers with `respond`.
+fn recorded_responses(
+    respond: impl Fn(&Seen) -> Vec<u8> + Send + Sync + 'static,
+    requests: &[Value],
+) -> Vec<Value> {
+    let (provider, _seen) = fake_upstream(respond);
+    let harness = Harness::start(
+        vec![Route::new("openai", &format!("http://{provider}")).expect("route")],
+        1 << 20,
+    );
+    for request in requests {
+        let (status, _, _) = harness.exchange(
+            "POST",
+            "/openai/v1/chat/completions",
+            &[("content-type", "application/json")],
+            request.to_string().as_bytes(),
+        );
+        assert_eq!(status, 200);
+    }
+    let archive = harness.stop();
+    archive.export_runs().expect("export")[0]
+        .steps
+        .iter()
+        .map(|step| step.response.clone())
+        .collect()
+}
+
+/// hyper stops reading a body that says it has ended (here by its length) without asking for the next
+/// frame, and drops it: that is a complete answer, not a client that went away.
+#[test]
+fn a_complete_response_is_not_recorded_as_a_disconnect() {
+    let responses = recorded_responses(
+        |request| {
+            let body = r#"{"choices":[]}"#;
+            if request.body.windows(7).any(|w| w == b"chunked") {
+                format!(
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes()
+            } else {
+                http_response("200 OK", &[], body)
+            }
+        },
+        &[json!({"model": "length"}), json!({"model": "chunked"})],
+    );
+    let complete = json!({"status": 200, "body": {"choices": []}, "route": "openai"});
+    assert_eq!(responses, [complete.clone(), complete]);
+}
+
+/// An SDK that times out hangs up before the provider has sent a byte.
+#[test]
+fn a_call_given_up_before_the_response_begins_is_recorded() {
+    let provider = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let harness = Harness::start(
+        vec![
+            Route::new(
+                "openai",
+                &format!("http://{}", provider.local_addr().expect("addr")),
+            )
+            .expect("route"),
+        ],
+        1 << 20,
+    );
+    let client = harness.post("/openai/v1/chat/completions", r#"{"model":"slow"}"#);
+    let (mut upstream, _) = provider.accept().expect("forwarded");
+    let mut first = [0; 1];
+    upstream.read_exact(&mut first).expect("request");
+    drop(client);
+    let step = harness
+        .steps
+        .recv_timeout(Duration::from_secs(10))
+        .expect("recorded when the client hung up");
+    assert_eq!(step.model_or_server, "slow");
+    let archive = harness.stop();
+    assert_eq!(
+        archive.export_runs().expect("export")[0].steps[0].response,
+        json!({"client_disconnected": true, "route": "openai"})
+    );
+}
+
+/// Gemini takes its API key in the query string, and reqwest names the URL in its errors.
+#[test]
+fn a_key_in_the_query_string_stays_out_of_the_archive_and_the_answer() {
+    let refused = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = refused.local_addr().expect("addr");
+    drop(refused);
+    let harness = Harness::start(
+        vec![Route::new("gemini", &format!("http://{addr}")).expect("route")],
+        1 << 20,
+    );
+    let (status, _, body) = harness.exchange(
+        "POST",
+        "/gemini/v1beta/models/g:generateContent?key=AIza-secret",
+        &[("content-type", "application/json")],
+        br#"{"contents":[]}"#,
+    );
+    assert_eq!(status, 502);
+    let body = String::from_utf8(body).expect("utf-8");
+    let archive = harness.stop();
+    let steps = &archive.export_runs().expect("export")[0].steps;
+    let error = steps[0].response["upstream_error"]
+        .as_str()
+        .expect("recorded");
+    assert!(error.contains("upstream `gemini` failed"), "{error}");
+    for text in [body.as_str(), error] {
+        assert!(!text.contains("AIza-secret"), "{text}");
+        assert!(!text.contains(&addr.to_string()), "{text}");
+    }
+}
+
+/// The order of keys is part of the prompt a provider renders tool schemas into, and of its cache key.
+#[test]
+fn a_recorded_request_keeps_the_key_order_it_was_sent_with() {
+    let sent = r#"{"model":"m","tools":[{"name":"write","input_schema":{"type":"object","properties":{"path":{},"content":{},"append":{}}}}],"messages":[]}"#;
+    let (provider, _seen) = fake_upstream(|_| http_response("200 OK", &[], "{}"));
+    let harness = Harness::start(
+        vec![Route::new("openai", &format!("http://{provider}")).expect("route")],
+        1 << 20,
+    );
+    harness.exchange("POST", "/openai/v1/messages", &[], sent.as_bytes());
+    let archive = harness.stop();
+    let step = &archive.export_runs().expect("export")[0].steps[0];
+    assert_eq!(step.request.to_string(), sent);
+}
+
+#[test]
+fn compressed_requests_are_forwarded_as_sent_and_recorded_inflated() {
+    let request = br#"{"model":"packed"}"#;
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(request).expect("gzip");
+    let gzip = gzip.finish().expect("gzip");
+    let zstd = ruzstd::encoding::compress_to_vec(
+        &request[..],
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    let (provider, seen) = fake_upstream(|_| http_response("200 OK", &[], "{}"));
+    let harness = Harness::start(
+        vec![Route::new("openai", &format!("http://{provider}")).expect("route")],
+        1 << 20,
+    );
+    for (encoding, body) in [("gzip", &gzip[..]), ("zstd", &zstd[..]), ("br", b"\x0b")] {
+        let (status, _, _) = harness.exchange(
+            "POST",
+            "/openai/v1/responses",
+            &[("content-encoding", encoding)],
+            body,
+        );
+        assert_eq!(status, 200, "{encoding}");
+        let forwarded = seen
+            .recv_timeout(Duration::from_secs(5))
+            .expect("forwarded");
+        assert_eq!(forwarded.body, body, "{encoding}");
+        assert_eq!(
+            header(&forwarded.headers, "content-encoding"),
+            Some(encoding)
+        );
+    }
+    let notice = harness
+        .notices
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the user is told what is missing");
+    assert!(
+        notice.contains("not recorded") && notice.contains("`br`"),
+        "{notice}"
+    );
+    let archive = harness.stop();
+    let steps = &archive.export_runs().expect("export")[0].steps;
+    assert_eq!(steps.len(), 2);
+    assert!(
+        steps
+            .iter()
+            .all(|step| step.request == json!({"model": "packed"}))
+    );
+}
+
+#[test]
+fn a_model_without_a_price_is_mentioned_once() {
+    let (provider, _seen) = fake_upstream(|_| {
+        http_response(
+            "200 OK",
+            &[],
+            r#"{"usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
+        )
+    });
+    let harness = Harness::start(
+        vec![Route::new("openai", &format!("http://{provider}")).expect("route")],
+        1 << 20,
+    );
+    for model in ["nobody-knows", "nobody-knows", "gpt-5.4"] {
+        let request = json!({ "model": model }).to_string();
+        harness.exchange("POST", "/openai/v1/responses", &[], request.as_bytes());
+        harness
+            .steps
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recorded");
+    }
+    let notices: Vec<String> = harness.notices.try_iter().collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("`nobody-knows`"), "{notices:?}");
+    harness.stop();
+}
+
+/// A stream an MCP client only listens on never ends by itself; stopping must not wait for it.
+#[test]
+fn stopping_ends_the_streams_mcp_clients_listen_on() {
+    let server = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let harness = Harness::start(
+        vec![
+            Route::parse_mcp(&format!(
+                "mc=http://{}/mcp",
+                server.local_addr().expect("addr")
+            ))
+            .expect("route"),
+        ],
+        1 << 20,
+    );
+    let mut client = TcpStream::connect(harness.addr).expect("connect");
+    client
+        .write_all(b"GET /mc HTTP/1.1\r\nhost: proxy\r\naccept: text/event-stream\r\n\r\n")
+        .expect("request");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let (mut upstream, _) = server.accept().expect("forwarded");
+    // An answer that comes before the request makes the proxy give the connection up and open another.
+    let mut request = BufReader::new(upstream.try_clone().expect("clone"));
+    let mut line = String::new();
+    while line != "\r\n" {
+        line.clear();
+        assert_ne!(request.read_line(&mut line).expect("request"), 0);
+    }
+    upstream
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n: hello\n\n")
+        .expect("head");
+    let mut seen = Vec::new();
+    let mut buffer = [0; 256];
+    while !seen.windows(5).any(|w| w == b"hello") {
+        let n = client.read(&mut buffer).expect("read");
+        assert!(n > 0, "ended before the proxy stopped");
+        seen.extend_from_slice(&buffer[..n]);
+    }
+    let asked = std::time::Instant::now();
+    let mut harness = harness;
+    let _ = harness.shutdown.take().expect("running").send(());
+    client
+        .read_to_end(&mut seen)
+        .expect("the proxy ends the stream");
+    assert!(seen.ends_with(b"0\r\n\r\n"), "ended cleanly");
+    assert!(asked.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn requests_a_failed_mcp_exchange_leaves_unanswered_are_recorded_at_once() {
+    let (server, _seen) = fake_upstream(|request| {
+        let text = String::from_utf8_lossy(&request.body);
+        if text.contains("broken") {
+            http_response(
+                "500 Internal Server Error",
+                &[("content-type", "text/plain")],
+                "boom",
+            )
+        } else {
+            http_response("404 Not Found", &[], "")
+        }
+    });
+    let harness = Harness::start(
+        vec![Route::parse_mcp(&format!("mc=http://{server}/mcp")).expect("route")],
+        1 << 20,
+    );
+    for name in ["broken", "gone"] {
+        let call = json!({"id": 1, "method": "tools/call", "params": {"name": name}});
+        harness.exchange(
+            "POST",
+            "/mc",
+            &[("mcp-session-id", "s")],
+            call.to_string().as_bytes(),
+        );
+        let step = harness
+            .steps
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recorded without waiting for the session to end");
+        assert_eq!(step.name, format!("tools/call:{name}"));
+    }
+    let archive = harness.stop();
+    let steps = &archive.export_runs().expect("export")[0].steps;
+    assert_eq!(
+        steps[0].response,
+        json!({"status": 500, "body_text": "boom", "unanswered": true})
+    );
+    assert_eq!(
+        steps[1].response,
+        json!({"status": 404, "unanswered": true})
+    );
+    assert_eq!(steps.len(), 2);
 }
 
 /// A Streamable HTTP MCP server: `initialize` starts session `s-1` (JSON response); `tools/call` answers

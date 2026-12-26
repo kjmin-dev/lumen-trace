@@ -71,6 +71,39 @@ class ForkSessionTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             session.execute_step(step.kind, step.name, step.model_or_server, step.request)
 
+    def test_concurrent_steps_get_an_index_each(self) -> None:
+        delays = {"a": 0.03, "b": 0.0, "c": 0.01}
+        indexes = []
+
+        async def live(index, kind, name, target, request):
+            indexes.append(index)
+            await asyncio.sleep(delays.get(name, 0.0))
+            if name not in delays:
+                raise OSError(name)
+            return LiveResult(response=name, duration_ms=int(delays[name] * 1000))
+
+        session = ForkSession(ROOT, "f", 0, live, now_ms=1_000)
+
+        def step(name):
+            return session.aexecute_step("mcp_tool_call", name, "mcp://fs", {"name": name})
+
+        async def agent():
+            first = await asyncio.gather(
+                *(step(n) for n in ("a", "broken", "b", "c")), return_exceptions=True
+            )
+            return first, await step("b")
+
+        first, retried = asyncio.run(agent())
+        self.assertIsInstance(first[1], OSError)
+        self.assertEqual(
+            [(s.name, s.step_index) for s in (first[0], *first[2:])], [("a", 0), ("b", 2), ("c", 3)]
+        )
+        self.assertEqual((retried.step_index, retried.started_at_ms), (1, 1_030))
+        self.assertEqual(indexes, [0, 1, 2, 3, 1])
+        run = session.to_run()
+        self.assertEqual([s.name for s in run.steps], ["a", "b", "b", "c"])
+        self.assertEqual([s.step_index for s in run.steps], [0, 1, 2, 3])
+
 
 class CassetteTest(unittest.TestCase):
     def test_calls_are_answered_in_any_order_each_recording_once(self) -> None:

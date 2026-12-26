@@ -25,7 +25,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
-use hyper::body::Incoming;
 use lumen_trace_format::{
     ExportedRun, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
 };
@@ -36,8 +35,8 @@ use tokio::net::TcpListener;
 use crate::mcp::lock;
 use crate::pricing::PriceTable;
 use crate::proxy::{
-    CallRecord, Capture, Clients, ProxyBody, Route, default_routes, error_chain, is_event_stream,
-    json_response, serve_connections,
+    CallRecord, Capture, Clients, Ending, ProxyBody, RequestBody, Route, default_routes,
+    is_event_stream, json_response, serve_connections, upstream_error,
 };
 use crate::recorder::now_ms;
 
@@ -304,7 +303,7 @@ pub async fn serve(
     Ok(())
 }
 
-async fn handle(state: Arc<DaemonState>, request: Request<Incoming>) -> Response<ProxyBody> {
+async fn handle(state: Arc<DaemonState>, request: Request<RequestBody>) -> Response<ProxyBody> {
     let mut response = if request.method() == Method::OPTIONS {
         preflight()
     } else {
@@ -347,7 +346,7 @@ fn preflight() -> Response<ProxyBody> {
 
 async fn respond(
     state: &DaemonState,
-    request: Request<Incoming>,
+    request: Request<RequestBody>,
 ) -> Result<Response<ProxyBody>, Failure> {
     let token = request
         .headers()
@@ -544,7 +543,7 @@ impl DaemonState {
                     format!(
                         "upstream `{}` failed: {}",
                         live.route.name,
-                        error_chain(&err)
+                        upstream_error(err)
                     ),
                 )
             })?;
@@ -555,14 +554,15 @@ impl DaemonState {
             self.config.max_recorded_response_bytes,
         );
         // An answer that breaks off has still been paid for: keep what arrived, marked with the error.
-        let broke_off = loop {
+        let ending = loop {
             match upstream.chunk().await {
                 Ok(Some(bytes)) => capture.push(&bytes, now_ms()),
-                Ok(None) => break None,
-                Err(err) => break Some(error_chain(&err)),
+                Ok(None) => break Ending::Complete,
+                Err(err) => break Ending::UpstreamError(upstream_error(err)),
             }
         };
-        Ok(capture.finish(status, false, broke_off, &self.config.prices))
+        let (step, _) = capture.finish(status, ending, &self.config.prices);
+        Ok(step)
     }
 }
 
