@@ -30,14 +30,15 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use hyper_util::server::graceful::GracefulShutdown;
 use lumen_trace_format::{SpanLink, StepInput, StepKind};
 use lumen_trace_proxy::{SseStreamTap, TokenUsage};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use crate::genai::{self, SpanStep};
+use crate::live;
 use crate::mcp::{McpSession, caller_span, lock};
 use crate::otlp;
 use crate::pricing::{PriceTable, PricingOptions};
@@ -184,39 +185,42 @@ impl Default for ProxyConfig {
 
 pub(crate) type ProxyBody = BoxBody<Bytes, io::Error>;
 
-struct ResolvedRoute {
-    route: Route,
+pub(crate) struct ResolvedRoute {
+    pub(crate) route: Route,
     client: reqwest::Client,
+    /// Speaks HTTP/1.1 only, which WebSockets are opened with.
+    pub(crate) live_client: reqwest::Client,
 }
 
-struct ProxyState {
+pub(crate) struct ProxyState {
     routes: Vec<ResolvedRoute>,
     max_request_bytes: usize,
-    max_recorded_response_bytes: usize,
-    recorder: RecorderHandle,
-    prices: Prices,
-    stop: Stop,
+    pub(crate) max_recorded_response_bytes: usize,
+    pub(crate) recorder: RecorderHandle,
+    pub(crate) prices: Prices,
+    pub(crate) stop: Stop,
     otlp_grace: Duration,
     /// Streamable HTTP MCP sessions by route name and `Mcp-Session-Id`.
     mcp_sessions: Mutex<HashMap<(String, String), SharedSession>>,
     spans: Mutex<SpanMemory>,
+    pub(crate) live_sessions: Mutex<JoinSet<()>>,
 }
 
 type SharedSession = Arc<Mutex<McpSession>>;
 
 /// The price table, and the models a user has been told it lacks.
 #[derive(Clone)]
-struct Prices {
-    table: Arc<PriceTable>,
-    unpriced: Arc<Mutex<HashSet<String>>>,
+pub(crate) struct Prices {
+    pub(crate) table: Arc<PriceTable>,
+    pub(crate) unpriced: Arc<Mutex<HashSet<String>>>,
 }
 
 /// How far the proxy has got in stopping.
 #[derive(Clone)]
-struct Stop {
+pub(crate) struct Stop {
     /// Turns true when the proxy starts to stop: calls in flight may finish, but streams that only wait for
     /// news end now.
-    requested: watch::Receiver<bool>,
+    pub(crate) requested: watch::Receiver<bool>,
     /// Set once the proxy cuts off what is still open.
     cut_off: Arc<AtomicBool>,
 }
@@ -254,7 +258,7 @@ pub(crate) enum Ending {
 
 impl Ending {
     /// Notes in a recorded response what kept it from completing.
-    fn note(self, response: &mut Map<String, Value>) {
+    pub(crate) fn note(self, response: &mut Map<String, Value>) {
         let (key, value) = match self {
             Self::Complete => return,
             Self::ClientDisconnected => ("client_disconnected", Value::Bool(true)),
@@ -320,8 +324,16 @@ pub(crate) struct Clients {
 
 impl Clients {
     pub(crate) fn new() -> io::Result<Self> {
+        Self::build(reqwest::Client::builder)
+    }
+
+    fn http1_only() -> io::Result<Self> {
+        Self::build(|| reqwest::Client::builder().http1_only())
+    }
+
+    fn build(new: impl Fn() -> reqwest::ClientBuilder) -> io::Result<Self> {
         let builder = || {
-            reqwest::Client::builder()
+            new()
                 .tcp_nodelay(true)
                 // Redirects belong to the application, exactly as without the proxy.
                 .redirect(reqwest::redirect::Policy::none())
@@ -391,7 +403,9 @@ pub(crate) async fn serve_connections<F>(
 ) where
     F: Future<Output = Response<ProxyBody>> + Send + 'static,
 {
-    let graceful = GracefulShutdown::new();
+    // Every connection holds a receiver, so the sender also tells when the last one has ended. hyper-util's
+    // `GracefulShutdown` does the same, but not for connections that may become WebSockets.
+    let (stopping, stop) = watch::channel(false);
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -409,17 +423,25 @@ pub(crate) async fn serve_connections<F>(
                     async move { Ok::<_, Infallible>(response.await) }
                 });
                 let connection = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service);
-                let connection = graceful.watch(connection);
+                    .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades();
+                let mut stop = stop.clone();
                 tokio::spawn(async move {
+                    tokio::pin!(connection);
+                    tokio::select! {
+                        _ = &mut connection => return,
+                        _ = stop.wait_for(|stopping| *stopping) => {}
+                    }
+                    connection.as_mut().graceful_shutdown();
                     let _ = connection.await;
                 });
             }
             () = &mut shutdown => break,
         }
     }
-    drop(listener);
-    let _ = tokio::time::timeout(drain_timeout, graceful.shutdown()).await;
+    drop((listener, stop));
+    let _ = stopping.send(true);
+    let _ = tokio::time::timeout(drain_timeout, stopping.closed()).await;
 }
 
 /// Serves `listener` until `shutdown` resolves, then stops accepting, ends the streams MCP clients listen on
@@ -433,6 +455,7 @@ pub async fn serve(
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
     let clients = Clients::new()?;
+    let live_clients = Clients::http1_only()?;
     let (stopping, requested) = watch::channel(false);
     let stop = Stop {
         requested,
@@ -445,6 +468,7 @@ pub async fn serve(
             .into_iter()
             .map(|route| ResolvedRoute {
                 client: route.client(&clients),
+                live_client: route.client(&live_clients),
                 route,
             })
             .collect(),
@@ -459,17 +483,27 @@ pub async fn serve(
         otlp_grace: config.otlp_grace,
         mcp_sessions: Mutex::new(HashMap::new()),
         spans: Mutex::new(SpanMemory::default()),
+        live_sessions: Mutex::new(JoinSet::new()),
     });
 
     let handler = {
         let state = Arc::clone(&state);
         move |request| handle(Arc::clone(&state), request)
     };
+    let mut deadline = None;
     let shutdown = async {
         shutdown.await;
+        deadline = Some(tokio::time::Instant::now() + config.drain_timeout);
         let _ = stopping.send(true);
     };
     serve_connections(listener, shutdown, config.drain_timeout, handler).await;
+    // Connections that became WebSockets are not among those waited for so far.
+    let mut live = std::mem::take(&mut *lock(&state.live_sessions));
+    if let Some(deadline) = deadline {
+        let ended = async { while live.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout_at(deadline, ended).await;
+    }
+    live.shutdown().await;
     // MCP sessions the client never ended: their pending requests go unanswered.
     let sessions: Vec<_> = lock(&state.mcp_sessions).drain().map(|(_, s)| s).collect();
     let ended_at = now_ms();
@@ -663,7 +697,7 @@ fn may_be_recorded(headers: &HeaderMap, body: &[u8]) -> bool {
 
 /// What a call came to, with a notice if it cannot be recorded, or is recorded without a price `unpriced`
 /// has not mentioned yet.
-fn prepared(
+pub(crate) fn prepared(
     recorded: Result<Option<PricedStep>, String>,
     unpriced: Option<&Mutex<HashSet<String>>>,
 ) -> Prepared {
@@ -721,6 +755,10 @@ async fn handle(state: Arc<ProxyState>, request: Request<RequestBody>) -> Respon
     if let Some(query) = request.uri().query() {
         url.push('?');
         url.push_str(query);
+    }
+
+    if resolved.route.kind == RouteKind::Llm && live::is_websocket(request.headers()) {
+        return live::handle(&state, resolved, rest, url, request).await;
     }
 
     let (parts, body) = request.into_parts();
@@ -824,7 +862,7 @@ async fn send_upstream(
 
 /// The client's response: the upstream's status, headers and body, with `observer` seeing the body, which
 /// ends early if `until` resolves.
-fn relayed_response(
+pub(crate) fn relayed_response(
     upstream: reqwest::Response,
     observer: Option<Box<dyn FrameObserver>>,
     stop: &Stop,
@@ -1095,7 +1133,7 @@ fn otlp_error(protobuf: bool, status: StatusCode, message: &str) -> Response<Pro
 
 /// Sees a response body as it is relayed: each frame after hyper has written it to the client, then
 /// how the body ended.
-trait FrameObserver: Send + Sync {
+pub(crate) trait FrameObserver: Send + Sync {
     fn frame(&mut self, bytes: &[u8], arrived_ms: i64);
     fn finish(self: Box<Self>, ending: Ending);
 }
@@ -1423,7 +1461,7 @@ impl Capture {
 /// A recorded call, and whether its cost is known.
 pub(crate) struct PricedStep {
     pub(crate) step: StepInput,
-    priced: bool,
+    pub(crate) priced: bool,
 }
 
 impl CallRecord {
@@ -1504,7 +1542,7 @@ pub(crate) fn model_of(request: &Value, path: &str) -> Option<String> {
 
 /// Hop-by-hop headers (RFC 9110 §7.6.1) and those the proxy rewrites. `accept-encoding` is dropped so
 /// upstreams answer uncompressed: the proxy must read the body to record it, and loopback needs no gzip.
-const REQUEST_HEADERS_NOT_FORWARDED: &[&str] = &[
+pub(crate) const REQUEST_HEADERS_NOT_FORWARDED: &[&str] = &[
     "connection",
     "keep-alive",
     "proxy-connection",
@@ -1518,7 +1556,7 @@ const REQUEST_HEADERS_NOT_FORWARDED: &[&str] = &[
     "accept-encoding",
 ];
 
-const RESPONSE_HEADERS_NOT_FORWARDED: &[&str] = &[
+pub(crate) const RESPONSE_HEADERS_NOT_FORWARDED: &[&str] = &[
     "connection",
     "keep-alive",
     "proxy-connection",
@@ -1529,7 +1567,7 @@ const RESPONSE_HEADERS_NOT_FORWARDED: &[&str] = &[
     "upgrade",
 ];
 
-fn forwarded_headers(headers: &HeaderMap, dropped: &[&str]) -> HeaderMap {
+pub(crate) fn forwarded_headers(headers: &HeaderMap, dropped: &[&str]) -> HeaderMap {
     // Headers a `Connection` header names are hop-by-hop too.
     let named_by_connection: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
@@ -1566,7 +1604,7 @@ pub(crate) fn bytes_response(
 }
 
 /// An error in the shape `OpenAI` and Anthropic SDKs read (`error.message`), so applications show it.
-fn error_response(status: StatusCode, message: &str) -> Response<ProxyBody> {
+pub(crate) fn error_response(status: StatusCode, message: &str) -> Response<ProxyBody> {
     json_response(
         status,
         &json!({"error": {"type": "lumen_trace_proxy_error", "message": message}}),
