@@ -4,6 +4,7 @@ import {
   ForkSession,
   parseTraceBundle,
   ReplayDivergenceError,
+  stringifyTraceBundle,
   toTimelineSwimlanes,
   TraceBundleError,
 } from '../src/index.js';
@@ -54,6 +55,11 @@ describe('parseTraceBundle', () => {
     expect((thrown(() => parseTraceBundle(inline)) as TraceBundleError).path).toBe(
       '$.runs[0].steps[2].response',
     );
+  });
+
+  it('reads what stringifyTraceBundle writes', () => {
+    const { runs } = parseTraceBundle(raw);
+    expect(parseTraceBundle(JSON.parse(stringifyTraceBundle(runs))).runs).toEqual(runs);
   });
 
   it('accepts tool calls and embeddings recorded from OpenTelemetry spans', () => {

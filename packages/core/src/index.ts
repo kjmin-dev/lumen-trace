@@ -27,10 +27,13 @@ export {
   TRACE_BUNDLE_VERSION,
   type TraceBundle,
   TraceBundleError,
+  stringifyTraceBundle,
 } from './bundle.js';
 export {
   canonicalizeJson,
   canonicallyEqual,
+  Cassette,
+  CassetteMissError,
   computeClientCassetteKey,
   ForkSession,
   type ForkSessionOptions,

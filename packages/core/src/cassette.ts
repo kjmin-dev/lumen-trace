@@ -223,3 +223,57 @@ export class ForkSession {
     };
   }
 }
+
+/** No unplayed recording of a call is left in the cassette. */
+export class CassetteMissError extends Error {
+  readonly kind: StepKind;
+  readonly modelOrServer: string;
+
+  constructor(kind: StepKind, modelOrServer: string, key: string) {
+    super(`no recording left for ${kind} ${modelOrServer}: ${key}`);
+    this.name = 'CassetteMissError';
+    this.kind = kind;
+    this.modelOrServer = modelOrServer;
+  }
+}
+
+/**
+ * Recorded steps keyed by call, for agents whose calls come in no fixed order: `play` returns the next
+ * unplayed recording of a call (same kind, target and canonical request), in recorded order among equal
+ * calls. Unlike `ForkSession` it does not care what was called before.
+ */
+export class Cassette {
+  private readonly recordings = new Map<string, TraceStep[]>();
+
+  constructor(steps: readonly TraceStep[]) {
+    for (const step of steps) {
+      const call = callOf(step.kind, step.modelOrServer, step.request);
+      const equal = this.recordings.get(call);
+      if (equal) equal.push(step);
+      else this.recordings.set(call, [step]);
+    }
+  }
+
+  static fromRun(run: TraceRun): Cassette {
+    return new Cassette(run.steps);
+  }
+
+  /** The recording of this call. Throws `CassetteMissError` when none is left. */
+  play(kind: StepKind, modelOrServer: string, request: JsonValue): TraceStep {
+    const step = this.recordings.get(callOf(kind, modelOrServer, request))?.shift();
+    if (step) return step;
+    const key = computeClientCassetteKey(kind, modelOrServer, request);
+    throw new CassetteMissError(kind, modelOrServer, key);
+  }
+
+  /** How many recordings no call has played yet. */
+  get unplayed(): number {
+    let count = 0;
+    for (const equal of this.recordings.values()) count += equal.length;
+    return count;
+  }
+}
+
+/** Unlike a cassette key, never the same for two different calls. */
+const callOf = (kind: StepKind, modelOrServer: string, request: JsonValue): string =>
+  canonicalizeJson([kind, modelOrServer, request]);

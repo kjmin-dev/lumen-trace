@@ -197,7 +197,21 @@ Recordings leave out headers and query strings, so the daemon supplies the ones 
 
 `toTimelineSwimlanes` gives agents' turns a lane and each agent's model and tool calls a pair of lanes of their own, so agents that run side by side do not overlap. `tokenArrivals` reads from a recorded stream when each event that carried output arrived and what text it brought; the console draws it above a step's payload with the longest gap, which tells a slow start from a stall.
 
-### 5.8 Comparing a fork with its parent
+### 5.8 Replaying a run (`lumen-trace replay`)
+
+`lumen-trace replay ARCHIVE` ([`replay.rs`](../crates/lumen-trace-recorder/src/replay.rs)) takes the proxy's place and answers from a recorded run: an agent pointed at it runs offline, at no cost and with the same answers each time. It opens the archive for reading only, connects to nothing and reads no API key.
+
+A call is looked up by its cassette key: kind, model or MCP server, and canonical request. The route it comes in on does not matter, nor does the order of calls. Each recording answers once, in recorded order among equal calls. That is the rule of `Cassette` in `@lumen-trace/core` and `lumen_trace`, which do the same inside a process. The answer is rebuilt from the recorded envelope: the status, and the body or the events. Whitespace and the pauses between events are not reproduced. Model calls recorded by the proxy and MCP requests by the client can answer; tools the agent runs itself run again, and calls known only from spans have no wire form. Recordings nobody saw the end of (cancelled, incomplete, over the size limit, or streams the provider broke off) are passed over.
+
+MCP servers are answered at `/NAME`, as plain JSON without a session. `initialize` is answered whatever client version asks, and `ping` always.
+
+A call without a recording is never forwarded. It gets a 404, which SDKs do not retry, or a JSON-RPC error; the message names the next unplayed call to the same API and the path at which the request departs from it (`messages[2].content`). The command exits with 1 if there was such a call, so a test run fails when the agent's prompts have changed.
+
+### 5.9 Importing bundles
+
+`lumen-trace import ARCHIVE BUNDLE` adds a bundle's runs to an archive: runs from another archive, or forks a `ForkSession` made in TypeScript (`stringifyTraceBundle`) or Python (`TraceBundle.to_json`), which can then be inspected, compared in the console and forked again. All runs are added in one transaction or none. Digests, cassette keys and outcomes are computed from the payloads, not taken from the bundle. A run id that is already in the archive, and a fork whose parent is in neither, are refused.
+
+### 5.10 Comparing a fork with its parent
 
 `compareFork` in `@lumen-trace/core` pairs a fork's live step with the recording it replaced. When the parent is itself a fork that only copied that step, it follows the lineage back to the live recording, since copies have no cost or duration. `readModelAnswer` reads text, tool calls and errors out of every recorded response shape: JSON bodies and event streams of OpenAI chat and Responses, Anthropic and Gemini, joining tool arguments that were streamed in fragments. Tool calls are aligned by name and order and their arguments compared as JSON, so key order never counts as a change; array items are aligned before they are compared, so an added message or tool is one addition. Texts are aligned by line, then by word inside changed lines. The alignment table is capped at 4 million cells, past which the differing middle counts as replaced, so a comparison never stalls the page.
 
