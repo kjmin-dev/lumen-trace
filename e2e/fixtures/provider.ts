@@ -74,6 +74,57 @@ function openAiStream(res: ServerResponse): void {
   ]);
 }
 
+/**
+ * Streams one `query_deploys` call whose arguments follow the system prompt, so a fork that edits the
+ * prompt gets a different call: a thorough agent looks back 7 days, any other 1.
+ */
+function openAiToolStream(res: ServerResponse, body: Fields): void {
+  const [first] = Array.isArray(body['messages']) ? (body['messages'] as unknown[]) : [];
+  const thorough = isFields(first) && String(first['content']).includes('thorough');
+  const chunk = (delta: Fields, finish: string | null) => ({
+    id: 'chatcmpl-tools',
+    object: 'chat.completion.chunk',
+    created: 1_796_256_000,
+    model: OPENAI_MODEL,
+    choices: [{ index: 0, delta, finish_reason: finish, logprobs: null }],
+  });
+  const call = (fn: Fields, rest: Fields = {}) => ({
+    tool_calls: [{ index: 0, function: fn, ...rest }],
+  });
+  sse(res, [
+    [
+      null,
+      chunk(
+        {
+          role: 'assistant',
+          content: null,
+          ...call({ name: 'query_deploys', arguments: '' }, { id: 'call_1', type: 'function' }),
+        },
+        null,
+      ),
+    ],
+    [null, chunk(call({ arguments: '{"service":"checkout",' }), null)],
+    [null, chunk(call({ arguments: `"days":${thorough ? 7 : 1}}` }), null)],
+    [null, chunk({}, 'tool_calls')],
+    [
+      null,
+      {
+        id: 'chatcmpl-tools',
+        object: 'chat.completion.chunk',
+        created: 1_796_256_000,
+        model: OPENAI_MODEL,
+        choices: [],
+        usage: {
+          prompt_tokens: thorough ? 1300 : 1200,
+          completion_tokens: 40,
+          total_tokens: thorough ? 1340 : 1240,
+        },
+      },
+    ],
+    [null, '[DONE]'],
+  ]);
+}
+
 function completion(model: string, usage: Fields): Fields {
   return {
     id: 'chatcmpl-json',
@@ -197,7 +248,8 @@ export async function startFakeProvider(): Promise<FakeProvider> {
       const path = url.split('?')[0];
       const streamed = isFields(body) && body['stream'] === true;
       if (path === '/v1/chat/completions') {
-        if (streamed) openAiStream(res);
+        if (streamed && Array.isArray(body['tools'])) openAiToolStream(res, body);
+        else if (streamed) openAiStream(res);
         else
           json(
             res,
