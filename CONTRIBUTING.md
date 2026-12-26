@@ -25,7 +25,7 @@ mise run check
 3. Formatting, strict `oxlint` rules, `tsrs` TypeScript 7.1 compilation, Vitest unit tests, and Vite production bundle (`mise run check:js`).
 4. `rustfmt`, `clippy::all` + `clippy::pedantic` with `-D warnings` and `unsafe_code = "deny"`, and Cargo workspace tests with every feature enabled, which builds the scripted MCP server the end-to-end live-recording test drives (`mise run check:rust`).
 5. Ruff formatting and lint rules, and the Python package's tests against the shared fixtures with warnings as errors (`mise run check:py`).
-6. The official OpenAI, Anthropic, Google Gen AI, MCP and OpenTelemetry SDKs recorded through the `lumen-trace` binary into one run (`mise run check:e2e`).
+6. The official OpenAI, Anthropic, Google Gen AI, MCP and OpenTelemetry SDKs recorded through the `lumen-trace` binary into one run, and a step edited and forked live in the rendered console (`mise run check:e2e`).
 
 Read [AGENTS.md](AGENTS.md) and [docs/design.md](docs/design.md) before changing storage schemas or wiretap state machines.
 

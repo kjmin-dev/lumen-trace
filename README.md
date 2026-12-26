@@ -12,17 +12,17 @@ Lumen Trace sits transparently across LLM streaming endpoints (OpenAI, Anthropic
 
 ## Workspace layout
 
-| Path                          | Stack                                              | Purpose                                                                                                                                       |
-| ----------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `crates/lumen-trace-format`   | Rust 1.100, SQLite WAL, SHA-256, Deflate           | Portable `.trace` archive format, content-addressed blob store, canonical JSON cassette keys, and fork lineage                                |
-| `crates/lumen-trace-proxy`    | Rust 1.100                                         | Chunk-boundary-safe SSE event parser with token timing and usage, and bidirectional MCP JSON-RPC 2.0 correlator                               |
-| `crates/lumen-trace-recorder` | Rust 1.100, Tokio, hyper, reqwest (rustls), prost  | Live recording: the HTTP/SSE and MCP pass-through proxy, the OTLP span receiver, the stdio MCP relay, list-price costing, the writer thread   |
-| `crates/lumen-trace-cli`      | Rust 1.100, Clap                                   | `lumen-trace` binary (`proxy`, `mcp`, `demo`, `inspect`, `verify`, `fork`, `export`)                                                          |
-| `crates/lumen-trace-gates`    | Rust 1.100                                         | Reproducible workloads and runner for the measurement gates in the design doc                                                                 |
-| `packages/core`               | TypeScript 7.1 (`tsrs`)                            | `@lumen-trace/core` deterministic `ForkSession` cassette replayer, `.trace` reader, and `@lumen-ticks/core` / `@lumen-timeline/core` adapters |
-| `apps/console`                | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Flight Deck web inspector for step waterfalls, cassette fork scrubbing, and payload inspection                                                |
-| `python`                      | Python 3.10+, standard library only                | `lumen_trace`: `.trace` reader, canonical JSON and cassette keys, `ForkSession` and `Cassette` replay                                         |
-| `e2e`                         | TypeScript, official SDKs, OpenTelemetry           | One agent session through the real OpenAI, Anthropic, Google Gen AI, MCP and OTLP clients, recorded into one run                              |
+| Path                          | Stack                                              | Purpose                                                                                                                                                           |
+| ----------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/lumen-trace-format`   | Rust 1.100, SQLite WAL, SHA-256, Deflate           | Portable `.trace` archive format, content-addressed blob store, canonical JSON cassette keys, and fork lineage                                                    |
+| `crates/lumen-trace-proxy`    | Rust 1.100                                         | Chunk-boundary-safe SSE event parser with token timing and usage, and bidirectional MCP JSON-RPC 2.0 correlator                                                   |
+| `crates/lumen-trace-recorder` | Rust 1.100, Tokio, hyper, reqwest (rustls), prost  | Live recording: the HTTP/SSE and MCP pass-through proxy, the OTLP span receiver, the stdio MCP relay, the live-fork daemon, list-price costing, the writer thread |
+| `crates/lumen-trace-cli`      | Rust 1.100, Clap                                   | `lumen-trace` binary (`proxy`, `mcp`, `serve`, `demo`, `inspect`, `verify`, `fork`, `export`)                                                                     |
+| `crates/lumen-trace-gates`    | Rust 1.100                                         | Reproducible workloads and runner for the measurement gates in the design doc                                                                                     |
+| `packages/core`               | TypeScript 7.1 (`tsrs`)                            | `@lumen-trace/core` deterministic `ForkSession` cassette replayer, `.trace` reader, fork comparison, and `@lumen-ticks/core` / `@lumen-timeline/core` adapters    |
+| `apps/console`                | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Flight Deck web inspector for step waterfalls, payload inspection, editing and forking a step live, and comparing the result                                      |
+| `python`                      | Python 3.10+, standard library only                | `lumen_trace`: `.trace` reader, canonical JSON and cassette keys, `ForkSession` and `Cassette` replay                                                             |
+| `e2e`                         | TypeScript, official SDKs, OpenTelemetry           | One agent session through the real OpenAI, Anthropic, Google Gen AI, MCP and OTLP clients, recorded into one run; a live fork made in the console                 |
 
 ## Quickstart
 
@@ -95,6 +95,19 @@ Run the measurement gates (release build; targets are for Apple M-series):
 ```sh
 mise run gates
 ```
+
+## Fork a step live
+
+`lumen-trace serve` opens an archive to the console and runs forks from it. Start the console, then the daemon with your API key in its environment, and open the link it prints:
+
+```sh
+pnpm dev:console
+OPENAI_API_KEY=sk-... lumen-trace serve session.trace
+```
+
+Select a model call, choose **Edit and fork**, change its system prompt, tools or request, and run it. The steps before it replay from the cassette, the edited step goes to the provider, and the console compares the two answers: cost, tokens, latency, tool arguments and text. The fork is saved in the archive as a run of its own.
+
+Keys are read from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` and `GEMINI_API_KEY` (or `GOOGLE_API_KEY`); they are sent only to their provider and never recorded. `--route NAME=URL` adds an upstream, `--api-key-env NAME=VARIABLE` names its key, and `--header NAME=HEADER:VALUE` sends a header the recording left out, such as `anthropic-beta`. The printed link carries an access token: treat it like a password while the daemon runs.
 
 ## Deterministic fork replay in TypeScript
 
