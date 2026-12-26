@@ -63,6 +63,8 @@ pub enum TraceFormatError {
     },
     #[error("run `{0}` does not exist")]
     MissingRun(String),
+    #[error("step {step_index} of run `{run_id}` is not the call the fork was made from")]
+    ForkPointChanged { run_id: String, step_index: u32 },
     #[error(
         "archive schema version `{0}` is newer than this build supports ({TRACE_SCHEMA_VERSION})"
     )]
@@ -833,46 +835,76 @@ impl TraceArchive {
         fork_step_index: u32,
         created_at_ms: i64,
     ) -> Result<u32, TraceFormatError> {
-        let parent_agent: Option<String> = self
+        let tx = self
             .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let copied = insert_fork(
+            &tx,
+            parent_run_id,
+            new_run_id,
+            fork_step_index,
+            created_at_ms,
+        )?;
+        tx.commit()?;
+        Ok(copied)
+    }
+
+    /// Forks `parent_run_id` at `step.step_index` and appends `step`, the call made live in place of the
+    /// parent's step there, in one transaction: a reader sees the whole fork or none of it.
+    ///
+    /// `replaces` is the cassette key of the parent step the call was made from. A recorder that stops
+    /// renumbers its run, so if another call holds that index by now the fork fails with
+    /// [`TraceFormatError::ForkPointChanged`] rather than replay the wrong prefix. The copied steps take
+    /// the live call's start time, which is also the fork's creation time.
+    pub fn fork_run_with_step(
+        &mut self,
+        parent_run_id: &str,
+        new_run_id: &str,
+        replaces: &str,
+        step: &StepInput,
+    ) -> Result<StoredStep, TraceFormatError> {
+        let stored = self.store_payloads(step)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert_fork(
+            &tx,
+            parent_run_id,
+            new_run_id,
+            step.step_index,
+            step.started_at_ms,
+        )?;
+        let current: Option<String> = tx
             .query_row(
-                "SELECT agent_name FROM runs WHERE run_id = ?1",
-                params![parent_run_id],
+                "SELECT cassette_key FROM steps WHERE run_id = ?1 AND step_index = ?2",
+                params![parent_run_id, step.step_index],
                 |r| r.get(0),
             )
             .optional()?;
-        let Some(agent_name) = parent_agent else {
-            return Err(TraceFormatError::MissingRun(parent_run_id.to_owned()));
-        };
-
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO runs (run_id, agent_name, created_at_ms, parent_run_id, fork_step_index)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                new_run_id,
-                agent_name,
-                created_at_ms,
-                parent_run_id,
-                fork_step_index
-            ],
-        )?;
-
-        let copied = tx.execute(
-            "INSERT INTO steps (
-                run_id, step_index, kind, name, model_or_server, cassette_key,
-                started_at_ms, duration_ms, ttft_ms, input_tokens, output_tokens,
-                cost_microdollars, replayed_from_cassette, request_hash, response_hash
-             )
-             SELECT ?1, step_index, kind, name, model_or_server, cassette_key,
-                    ?2, 0, 0, input_tokens, output_tokens, 0, 1, request_hash, response_hash
-             FROM steps
-             WHERE run_id = ?3 AND step_index < ?4
-             ORDER BY step_index ASC",
-            params![new_run_id, created_at_ms, parent_run_id, fork_step_index],
-        )?;
+        if current.as_deref() != Some(replaces) {
+            return Err(TraceFormatError::ForkPointChanged {
+                run_id: parent_run_id.to_owned(),
+                step_index: step.step_index,
+            });
+        }
+        insert_step(&tx, new_run_id, step.step_index, step, &stored)?;
         tx.commit()?;
-        Ok(copied as u32)
+        Ok(stored.into_step(step.step_index, step))
+    }
+
+    /// One step of a run, or `None` when the run or the step does not exist.
+    pub fn get_step(
+        &self,
+        run_id: &str,
+        step_index: u32,
+    ) -> Result<Option<StoredStep>, TraceFormatError> {
+        Ok(self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT {STEP_COLUMNS} FROM steps WHERE run_id = ?1 AND step_index = ?2"
+            ))?
+            .query_row(params![run_id, step_index], stored_step_from_row)
+            .optional()?)
     }
 
     pub fn list_steps(&self, run_id: &str) -> Result<Vec<StoredStep>, TraceFormatError> {
@@ -1182,17 +1214,44 @@ impl TraceArchive {
     /// Every run with its steps and their verified request/response payloads, in the JSON shape of
     /// `TraceRun` from `@lumen-trace/core`.
     pub fn export_runs(&self) -> Result<Vec<ExportedRun>, TraceFormatError> {
-        let summaries = self.summarize_runs()?;
-        let mut runs = Vec::with_capacity(summaries.len());
-        for summary in summaries {
-            let meta = summary.metadata;
-            let mut steps = Vec::new();
-            for step in self.list_steps(&meta.run_id)? {
-                let request = self.get_json_blob(&step.request_hash)?;
-                let response = self.get_json_blob(&step.response_hash)?;
-                steps.push(ExportedStep {
+        self.summarize_runs()?
+            .into_iter()
+            .map(|summary| self.export(summary.metadata))
+            .collect()
+    }
+
+    /// One run as [`Self::export_runs`] gives it, or `None` when it does not exist.
+    pub fn export_run(&self, run_id: &str) -> Result<Option<ExportedRun>, TraceFormatError> {
+        self.conn
+            .query_row(
+                "SELECT run_id, agent_name, created_at_ms, parent_run_id, fork_step_index
+                 FROM runs WHERE run_id = ?1",
+                params![run_id],
+                |r| {
+                    Ok(RunMetadata {
+                        run_id: r.get(0)?,
+                        agent_name: r.get(1)?,
+                        created_at_ms: r.get(2)?,
+                        parent_run_id: r.get(3)?,
+                        fork_step_index: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?
+            .map(|metadata| self.export(metadata))
+            .transpose()
+    }
+
+    fn export(&self, meta: RunMetadata) -> Result<ExportedRun, TraceFormatError> {
+        let steps = self
+            .list_steps(&meta.run_id)?
+            .into_iter()
+            .map(|step| {
+                Ok(ExportedStep {
                     step_index: step.step_index,
                     kind: step.kind,
+                    request: self.get_json_blob(&step.request_hash)?,
+                    response: self.get_json_blob(&step.response_hash)?,
                     name: step.name,
                     model_or_server: step.model_or_server,
                     cassette_key: step.cassette_key,
@@ -1203,20 +1262,17 @@ impl TraceArchive {
                     output_tokens: step.output_tokens,
                     cost_microdollars: step.cost_microdollars,
                     replayed_from_cassette: step.replayed_from_cassette,
-                    request,
-                    response,
-                });
-            }
-            runs.push(ExportedRun {
-                run_id: meta.run_id,
-                agent_name: meta.agent_name,
-                created_at_ms: meta.created_at_ms,
-                parent_run_id: meta.parent_run_id,
-                fork_step_index: meta.fork_step_index,
-                steps,
-            });
-        }
-        Ok(runs)
+                })
+            })
+            .collect::<Result<Vec<_>, TraceFormatError>>()?;
+        Ok(ExportedRun {
+            run_id: meta.run_id,
+            agent_name: meta.agent_name,
+            created_at_ms: meta.created_at_ms,
+            parent_run_id: meta.parent_run_id,
+            fork_step_index: meta.fork_step_index,
+            steps,
+        })
     }
 
     fn get_json_blob(&self, digest: &str) -> Result<Value, TraceFormatError> {
@@ -1335,6 +1391,52 @@ fn insert_step(
         stored.response_hash,
     ])?;
     Ok(())
+}
+
+/// Inserts a run forked from `parent_run_id` and copies the parent's steps `0..fork_step_index` into it as
+/// cassette hits; returns how many there were.
+fn insert_fork(
+    conn: &Connection,
+    parent_run_id: &str,
+    new_run_id: &str,
+    fork_step_index: u32,
+    created_at_ms: i64,
+) -> Result<u32, TraceFormatError> {
+    let agent_name: Option<String> = conn
+        .query_row(
+            "SELECT agent_name FROM runs WHERE run_id = ?1",
+            params![parent_run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(agent_name) = agent_name else {
+        return Err(TraceFormatError::MissingRun(parent_run_id.to_owned()));
+    };
+    conn.execute(
+        "INSERT INTO runs (run_id, agent_name, created_at_ms, parent_run_id, fork_step_index)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            new_run_id,
+            agent_name,
+            created_at_ms,
+            parent_run_id,
+            fork_step_index
+        ],
+    )?;
+    let copied = conn.execute(
+        "INSERT INTO steps (
+            run_id, step_index, kind, name, model_or_server, cassette_key,
+            started_at_ms, duration_ms, ttft_ms, input_tokens, output_tokens,
+            cost_microdollars, replayed_from_cassette, request_hash, response_hash
+         )
+         SELECT ?1, step_index, kind, name, model_or_server, cassette_key,
+                ?2, 0, 0, input_tokens, output_tokens, 0, 1, request_hash, response_hash
+         FROM steps
+         WHERE run_id = ?3 AND step_index < ?4
+         ORDER BY step_index ASC",
+        params![new_run_id, created_at_ms, parent_run_id, fork_step_index],
+    )?;
+    Ok(copied as u32)
 }
 
 /// Outcome of a successful [`TraceArchive::verify_integrity`] pass.
@@ -2299,6 +2401,57 @@ mod tests {
             "forks refer to the parent by step index"
         );
         assert_eq!(names(&archive)[4].1, "first");
+    }
+
+    #[test]
+    fn a_fork_with_a_live_step_is_written_whole_or_not_at_all() {
+        let mut archive = TraceArchive::open_in_memory().expect("open");
+        archive.create_run(&run("r")).expect("run");
+        let recorded: Vec<StoredStep> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| {
+                archive
+                    .append_next_step("r", &live_step(name, json!({ "n": name })))
+                    .expect("append")
+            })
+            .collect();
+        let mut live = live_step("b", json!({"n": "edited"}));
+        live.step_index = 1;
+        live.started_at_ms = 9_000;
+
+        let stale = archive.fork_run_with_step("r", "fork", &recorded[2].cassette_key, &live);
+        assert!(
+            matches!(
+                stale,
+                Err(TraceFormatError::ForkPointChanged { step_index: 1, .. })
+            ),
+            "{stale:?}"
+        );
+        let missing = archive.fork_run_with_step("gone", "fork", "", &live);
+        assert!(matches!(missing, Err(TraceFormatError::MissingRun(_))));
+        assert!(archive.export_run("fork").expect("export").is_none());
+
+        let stored = archive
+            .fork_run_with_step("r", "fork", &recorded[1].cassette_key, &live)
+            .expect("fork");
+        assert_eq!(archive.get_step("fork", 1).expect("step"), Some(stored));
+        assert_eq!(archive.get_step("fork", 2).expect("step"), None);
+        let fork = archive.export_run("fork").expect("export").expect("fork");
+        assert_eq!(
+            (
+                fork.parent_run_id.as_deref(),
+                fork.fork_step_index,
+                fork.created_at_ms
+            ),
+            (Some("r"), Some(1), 9_000)
+        );
+        assert_eq!(fork.steps.len(), 2);
+        assert!(fork.steps[0].replayed_from_cassette);
+        assert_eq!(fork.steps[0].cassette_key, recorded[0].cassette_key);
+        assert!(!fork.steps[1].replayed_from_cassette);
+        assert_eq!(fork.steps[1].request, json!({"n": "edited"}));
+        assert_eq!(archive.export_runs().expect("export")[1], fork);
+        archive.verify_integrity().expect("verify");
     }
 
     #[test]
