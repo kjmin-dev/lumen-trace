@@ -25,7 +25,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
-use hyper::body::Incoming;
 use lumen_trace_format::{
     ExportedRun, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
 };
@@ -36,8 +35,8 @@ use tokio::net::TcpListener;
 use crate::mcp::lock;
 use crate::pricing::PriceTable;
 use crate::proxy::{
-    CallRecord, Capture, Clients, Ending, ProxyBody, Route, default_routes, is_event_stream,
-    json_response, serve_connections, upstream_error,
+    CallRecord, Capture, Clients, Ending, ProxyBody, RequestBody, Route, default_routes,
+    is_event_stream, json_response, serve_connections, upstream_error,
 };
 use crate::recorder::now_ms;
 
@@ -304,7 +303,7 @@ pub async fn serve(
     Ok(())
 }
 
-async fn handle(state: Arc<DaemonState>, request: Request<Incoming>) -> Response<ProxyBody> {
+async fn handle(state: Arc<DaemonState>, request: Request<RequestBody>) -> Response<ProxyBody> {
     let mut response = if request.method() == Method::OPTIONS {
         preflight()
     } else {
@@ -347,7 +346,7 @@ fn preflight() -> Response<ProxyBody> {
 
 async fn respond(
     state: &DaemonState,
-    request: Request<Incoming>,
+    request: Request<RequestBody>,
 ) -> Result<Response<ProxyBody>, Failure> {
     let token = request
         .headers()

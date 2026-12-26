@@ -333,6 +333,53 @@ impl Clients {
     }
 }
 
+/// Of a request answered before it was read, how much is still read, and for how long.
+const DRAIN_BYTES: usize = 1024 * 1024;
+const DRAIN_TIME: Duration = Duration::from_secs(2);
+
+/// A request's body. Dropped unread, because the request was refused by its head, it is read to its end (within
+/// limits) all the same: closing a connection with unread bytes resets it, and the client may lose the answer
+/// that says why.
+pub(crate) struct RequestBody(Option<Incoming>);
+
+impl Body for RequestBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        match self.0.as_mut() {
+            Some(body) => Pin::new(body).poll_frame(cx),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.0
+            .as_ref()
+            .map_or_else(http_body::SizeHint::default, Body::size_hint)
+    }
+}
+
+impl Drop for RequestBody {
+    fn drop(&mut self) {
+        if let Some(body) = self.0.take().filter(|body| !body.is_end_stream())
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(tokio::time::timeout(
+                DRAIN_TIME,
+                Limited::new(body, DRAIN_BYTES).collect(),
+            ));
+        }
+    }
+}
+
 /// Answers HTTP/1.1 requests on `listener` with `handler` until `shutdown` resolves, then stops accepting
 /// and waits up to `drain_timeout` for open connections to finish. A client that hangs up drops the
 /// handler's future.
@@ -340,7 +387,7 @@ pub(crate) async fn serve_connections<F>(
     listener: TcpListener,
     shutdown: impl Future<Output = ()>,
     drain_timeout: Duration,
-    handler: impl Fn(Request<Incoming>) -> F + Clone + Send + 'static,
+    handler: impl Fn(Request<RequestBody>) -> F + Clone + Send + 'static,
 ) where
     F: Future<Output = Response<ProxyBody>> + Send + 'static,
 {
@@ -357,8 +404,8 @@ pub(crate) async fn serve_connections<F>(
                 // Tokens are small writes; Nagle's algorithm would hold them back for the ACK of the last.
                 let _ = stream.set_nodelay(true);
                 let handler = handler.clone();
-                let service = service_fn(move |request| {
-                    let response = handler(request);
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let response = handler(request.map(|body| RequestBody(Some(body))));
                     async move { Ok::<_, Infallible>(response.await) }
                 });
                 let connection = http1::Builder::new()
@@ -589,7 +636,7 @@ fn recordable_request(
     parsed.ok().filter(Value::is_object)
 }
 
-async fn handle(state: Arc<ProxyState>, request: Request<Incoming>) -> Response<ProxyBody> {
+async fn handle(state: Arc<ProxyState>, request: Request<RequestBody>) -> Response<ProxyBody> {
     let started_at_ms = now_ms();
     let clock = Instant::now();
     let path = request.uri().path().to_owned();
@@ -871,7 +918,7 @@ fn status_of(status: StatusCode) -> Map<String, Value> {
 /// SDK configured with one `OTEL_EXPORTER_OTLP_ENDPOINT` for every signal does not log export errors.
 async fn handle_otlp(
     state: &ProxyState,
-    request: Request<Incoming>,
+    request: Request<RequestBody>,
     signal: &str,
 ) -> Response<ProxyBody> {
     let protobuf = request
