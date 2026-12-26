@@ -4,6 +4,7 @@ import {
   liveCallPath,
   type RunSummary,
   toLumenTicksSeries,
+  tokenArrivals,
 } from '@lumen-trace/core';
 import { type DragEvent, lazy, memo, Suspense, useEffect, useMemo, useState } from 'react';
 import { DEMO_BUNDLE, type LoadedBundle, loadBundleFile, loadFromDaemon } from './bundle-source.js';
@@ -18,6 +19,55 @@ function lineage(run: RunSummary): string {
   return run.parentRunId === null
     ? 'root'
     : `fork of ${run.parentRunId} @ step ${run.forkStepIndex ?? 0}`;
+}
+
+/** How many steps enclose one made under `parent`, for indenting an agent's calls below its turn. */
+function depthOf(run: RunSummary | undefined, parent: number | null | undefined): number {
+  let depth = 0;
+  // Parents come from outside and could name each other in a circle.
+  for (let at = parent ?? null; at !== null && depth < 8; depth += 1) {
+    at = run?.steps[at]?.parentStepIndex ?? null;
+  }
+  return depth;
+}
+
+/** How a streamed answer arrived: characters of text per event, over the time since the call started. */
+function Cadence({ loading }: { readonly loading: LoadingStep }) {
+  const { step } = loading;
+  const arrivals = useMemo(() => (step ? tokenArrivals(step.response) : []), [step]);
+  const last = arrivals.at(-1);
+  if (!last || arrivals.length < 2) return null;
+  const longest = Math.max(1, ...arrivals.map((a) => a.text.length));
+  const gap = Math.max(...arrivals.slice(1).map((a, i) => a.ms - (arrivals[i]?.ms ?? 0)));
+  return (
+    <figure className="mb-3" data-testid="cadence">
+      <svg
+        viewBox="0 0 1000 40"
+        preserveAspectRatio="none"
+        className="h-10 w-full rounded bg-zinc-950"
+        role="img"
+        aria-label="Token arrival"
+      >
+        {arrivals.map((arrival, i) => {
+          const height = arrival.text === '' ? 8 : 8 + (32 * arrival.text.length) / longest;
+          return (
+            <rect
+              // oxlint-disable-next-line react/no-array-index-key -- events have only their order
+              key={i}
+              x={(990 * arrival.ms) / Math.max(1, last.ms)}
+              y={40 - height}
+              width={4}
+              height={height}
+              className={arrival.text === '' ? 'fill-zinc-500' : 'fill-emerald-400'}
+            />
+          );
+        })}
+      </svg>
+      <figcaption className="font-mono text-xs text-zinc-500">
+        {arrivals.length} events in {last.ms} ms · longest gap {gap} ms
+      </figcaption>
+    </figure>
+  );
 }
 
 /** A step's payloads as JSON. Laying megabytes out is the costly part, so it is done once per step. */
@@ -282,6 +332,9 @@ export function App() {
               key={step.stepIndex}
               type="button"
               onClick={() => setSelectedIndex(step.stepIndex)}
+              style={{
+                paddingInlineStart: `${0.75 + 1.25 * depthOf(run, step.parentStepIndex)}rem`,
+              }}
               className={`flex w-full items-center justify-between rounded-lg border px-3 py-2.5 text-left text-sm transition ${
                 selectedIndex === step.stepIndex
                   ? 'border-emerald-500/60 bg-emerald-950/30'
@@ -291,6 +344,11 @@ export function App() {
               <div>
                 <span className="mr-2 font-mono text-xs text-zinc-500">#{step.stepIndex}</span>
                 <span className="font-medium text-zinc-100">{step.name}</span>
+                {step.outcome && step.outcome !== 'ok' ? (
+                  <span className="ml-2 rounded bg-red-500/20 px-2 py-0.5 font-mono text-xs text-red-300">
+                    {step.outcome}
+                  </span>
+                ) : null}
                 <p className="font-mono text-xs text-zinc-400">{step.modelOrServer}</p>
               </div>
               <div className="text-right font-mono text-xs">
@@ -330,6 +388,7 @@ export function App() {
               )
             ) : null}
           </div>
+          <Cadence loading={active} />
           {activeStep ? <Payload loading={active} /> : null}
         </section>
       </div>

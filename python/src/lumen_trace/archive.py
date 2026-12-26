@@ -34,7 +34,7 @@ BUNDLE_FORMAT = "lumen-trace.bundle"
 #: Newest bundle layout this reader understands. Version 2 writes each distinct payload once.
 BUNDLE_VERSION = 2
 #: Newest archive schema version this reader understands.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 STEP_KINDS = frozenset(
     {
@@ -48,6 +48,8 @@ STEP_KINDS = frozenset(
         "embedding",
     }
 )
+
+OUTCOMES = frozenset({"ok", "error", "cancelled", "incomplete"})
 
 _DIGEST_BYTES = 32
 
@@ -72,6 +74,10 @@ class TraceStep:
     replayed_from_cassette: bool
     request: JsonValue
     response: JsonValue
+    #: ``ok``, ``error``, ``cancelled`` or ``incomplete``; ``None`` in recordings that predate it.
+    outcome: str | None = None
+    #: The step this one was made under: the agent whose turn it is part of.
+    parent_step_index: int | None = None
 
     def to_json(self) -> dict[str, Any]:
         """The step as an exported bundle writes it (camelCase keys)."""
@@ -88,6 +94,8 @@ class TraceStep:
             "outputTokens": self.output_tokens,
             "costMicrodollars": self.cost_microdollars,
             "replayedFromCassette": self.replayed_from_cassette,
+            "outcome": self.outcome,
+            "parentStepIndex": self.parent_step_index,
             "request": self.request,
             "response": self.response,
         }
@@ -149,6 +157,12 @@ def _text(value: object, what: str) -> str:
     return value
 
 
+def _outcome(value: object, what: str) -> str | None:
+    if value is not None and value not in OUTCOMES:
+        raise TraceArchiveError(f"{what}: unknown outcome `{value}`")
+    return value
+
+
 def _step(fields: dict[str, Any], where: str) -> TraceStep:
     kind = _text(fields.get("kind"), f"{where}.kind")
     if kind not in STEP_KINDS:
@@ -171,6 +185,10 @@ def _step(fields: dict[str, Any], where: str) -> TraceStep:
         replayed_from_cassette=replayed,
         request=fields.get("request"),
         response=fields.get("response"),
+        outcome=_outcome(fields.get("outcome"), f"{where}.outcome"),
+        parent_step_index=_optional_integer(
+            fields.get("parentStepIndex"), f"{where}.parentStepIndex"
+        ),
     )
 
 
@@ -344,19 +362,24 @@ def _read(db: sqlite3.Connection) -> TraceBundle:
             f"archive schema version {version} is newer than this reader supports ({SCHEMA_VERSION})"
         )
     payloads = _Payloads(db)
+    # Version 4 added how steps ended and the spans that link them.
+    linked = "outcome, span_id, parent_span_id" if version >= 4 else "NULL, NULL, NULL"
     runs = []
     for run_id, agent, created, parent, fork_at in db.execute(
         "SELECT run_id, agent_name, created_at_ms, parent_run_id, fork_step_index FROM runs "
         "ORDER BY created_at_ms ASC, run_id ASC"
     ).fetchall():
         steps = []
-        for row in db.execute(
+        rows = db.execute(
             "SELECT step_index, kind, name, model_or_server, cassette_key, started_at_ms, "
             "duration_ms, ttft_ms, input_tokens, output_tokens, cost_microdollars, "
-            "replayed_from_cassette, request_hash, response_hash "
+            f"replayed_from_cassette, request_hash, response_hash, {linked} "
             "FROM steps WHERE run_id = ? ORDER BY step_index ASC",
             (run_id,),
-        ).fetchall():
+        ).fetchall()
+        by_span = {row[15]: row[0] for row in rows if row[15] is not None}
+        for row in rows:
+            made_under = by_span.get(row[16])
             where = f"step {row[0]} of run `{run_id}`"
             kind = _text(row[1], f"{where} kind")
             if kind not in STEP_KINDS:
@@ -378,6 +401,8 @@ def _read(db: sqlite3.Connection) -> TraceBundle:
                     != 0,
                     request=payloads.json(_text(row[12], f"{where} request_hash"), where),
                     response=payloads.json(_text(row[13], f"{where} response_hash"), where),
+                    outcome=_outcome(row[14], f"{where} outcome"),
+                    parent_step_index=None if made_under == row[0] else made_under,
                 )
             )
         runs.append(

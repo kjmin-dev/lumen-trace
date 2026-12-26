@@ -3,6 +3,7 @@ import type {
   RunOutline,
   RunSummary,
   StepKind,
+  StepOutcome,
   StepOutline,
   StepSummary,
   TraceRun,
@@ -45,6 +46,13 @@ const STEP_KINDS: ReadonlySet<string> = new Set<StepKind>([
   'system_checkpoint',
   'tool_call',
   'embedding',
+]);
+
+const OUTCOMES: ReadonlySet<unknown> = new Set<StepOutcome>([
+  'ok',
+  'error',
+  'cancelled',
+  'incomplete',
 ]);
 
 type Fields = { readonly [key: string]: unknown };
@@ -113,6 +121,11 @@ function summary(obj: Fields, path: string): StepSummary {
   const kind = str(obj, 'kind', path);
   if (!STEP_KINDS.has(kind))
     throw new TraceBundleError(`${path}.kind`, `unknown step kind "${kind}"`);
+  const outcome = obj['outcome'] ?? null;
+  if (outcome !== null && !OUTCOMES.has(outcome)) {
+    throw new TraceBundleError(`${path}.outcome`, `unknown outcome "${String(outcome)}"`);
+  }
+  const hasParent = (obj['parentStepIndex'] ?? null) !== null;
   return {
     stepIndex: nonNegative(obj, 'stepIndex', path),
     kind: kind as StepKind,
@@ -126,6 +139,8 @@ function summary(obj: Fields, path: string): StepSummary {
     outputTokens: nonNegative(obj, 'outputTokens', path),
     costMicrodollars: nonNegative(obj, 'costMicrodollars', path),
     replayedFromCassette: bool(obj, 'replayedFromCassette', path),
+    outcome: outcome as StepOutcome | null,
+    parentStepIndex: hasParent ? nonNegative(obj, 'parentStepIndex', path) : null,
   };
 }
 
@@ -190,6 +205,10 @@ function run<S extends StepSummary>(
         `${path}.steps[${i}].stepIndex`,
         `expected ${i}, got ${s.stepIndex}`,
       );
+    }
+    const parent = s.parentStepIndex ?? null;
+    if (parent !== null && (parent >= parsed.length || parent === i)) {
+      throw new TraceBundleError(`${path}.steps[${i}].parentStepIndex`, `no step ${parent}`);
     }
   });
   return {

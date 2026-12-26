@@ -2,6 +2,8 @@ export {
   toLumenTicksSeries,
   toTimelineSwimlanes,
   type TimelineClipDescriptor,
+  type TokenArrival,
+  tokenArrivals,
   type TimeValuePoint,
   type TraceChartSeries,
 } from './adapters.js';
@@ -66,6 +68,7 @@ export type {
   RunSummary,
   StepExecutionRequest,
   StepKind,
+  StepOutcome,
   StepOutline,
   StepSummary,
   TraceRun,

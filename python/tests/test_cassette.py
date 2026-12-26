@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from lumen_trace import (
@@ -26,6 +27,24 @@ def reordered(value):
 
 
 class ForkSessionTest(unittest.TestCase):
+    def test_agents_turns_are_copied_and_not_called(self) -> None:
+        turn = replace(ROOT.steps[0], kind="subagent_spawn", name="triage")
+        steps = tuple(
+            replace(step, step_index=index, parent_step_index=0 if index else None)
+            for index, step in enumerate((turn, *ROOT.steps))
+        )
+
+        def live(*_):
+            raise AssertionError("nothing runs live")
+
+        session = ForkSession(replace(ROOT, steps=steps), "run_py_agents", 3, live)
+        for step in ROOT.steps[:2]:
+            session.execute_step(step.kind, step.name, step.model_or_server, step.request)
+        self.assertEqual(
+            [step.name for step in session.to_run().steps],
+            ["triage", ROOT.steps[0].name, ROOT.steps[1].name],
+        )
+
     def test_the_prefix_replays_and_the_rest_runs_live(self) -> None:
         calls = []
 

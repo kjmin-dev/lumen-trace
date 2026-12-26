@@ -138,6 +138,8 @@ pub struct CompletedSseCapture {
     pub assembled_text: String,
     pub frames: Vec<TokenDeltaFrame>,
     pub events: Vec<SseEvent>,
+    /// When the read that completed each of `events` arrived.
+    pub event_times_ms: Vec<i64>,
     pub usage: TokenUsage,
 }
 
@@ -166,6 +168,7 @@ struct EventAssembler {
     frames: Vec<TokenDeltaFrame>,
     assembled: String,
     events: Vec<SseEvent>,
+    event_times_ms: Vec<i64>,
     usage: TokenUsage,
 }
 
@@ -227,6 +230,7 @@ impl SseStreamTap {
     /// Takes the events dispatched since the last call, for consumers that act on each event as it arrives
     /// (an MCP response stream) rather than on the finished stream. Taken events are not in [`Self::finish`].
     pub fn take_events(&mut self) -> Vec<SseEvent> {
+        self.events.event_times_ms.clear();
         std::mem::take(&mut self.events.events)
     }
 
@@ -242,6 +246,7 @@ impl SseStreamTap {
             assembled_text: events.assembled,
             frames: events.frames,
             events: events.events,
+            event_times_ms: events.event_times_ms,
             usage: events.usage,
         }
     }
@@ -300,6 +305,7 @@ impl EventAssembler {
             }
         }
         self.events.push(SseEvent { event, data });
+        self.event_times_ms.push(now_ms);
     }
 }
 

@@ -174,7 +174,7 @@ fn fixtures_dir() -> std::path::PathBuf {
 fn build_sample_archive(dest: &Path) {
     use std::fmt::Write as _;
 
-    use lumen_trace_format::{RunMetadata, StepInput, StepKind, TraceArchive};
+    use lumen_trace_format::{RunMetadata, SpanLink, StepInput, StepKind, TraceArchive};
     use serde_json::json;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -211,6 +211,7 @@ fn build_sample_archive(dest: &Path) {
         replayed_from_cassette: false,
         request_json: request,
         response_json: response,
+        span: SpanLink::default(),
     };
     let mut completion = step(
         StepKind::LlmCompletion,

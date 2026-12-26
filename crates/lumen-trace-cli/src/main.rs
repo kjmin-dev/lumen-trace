@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use lumen_trace_format::{
-    RunMetadata, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
+    RunMetadata, RunSummary, SpanLink, StepInput, StepKind, StoredStep, TraceArchive,
+    TraceFormatError,
 };
 use lumen_trace_recorder::daemon::{self, DaemonConfig, LiveRoute};
 use lumen_trace_recorder::pricing::PriceTable;
@@ -290,7 +291,7 @@ fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
                         },
                     );
                     println!(
-                        "{} ({}, {}) — {} steps ({} cassette), {} ms, {} in / {} out tok, ${:.4}",
+                        "{} ({}, {}) — {} steps ({} cassette), {} ms, {} in / {} out tok, ${:.4}{}",
                         summary.metadata.run_id,
                         summary.metadata.agent_name,
                         lineage,
@@ -300,6 +301,7 @@ fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
                         summary.total_input_tokens,
                         summary.total_output_tokens,
                         summary.total_cost_microdollars as f64 / 1_000_000.0,
+                        remarks(&summary),
                     );
                 }
             }
@@ -348,6 +350,18 @@ fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
             Ok(())
         }
     }
+}
+
+/// What a run's totals do not tell: calls that failed, and calls whose cost is missing from the sum.
+fn remarks(summary: &RunSummary) -> String {
+    let mut remarks = String::new();
+    if summary.unpriced_steps > 0 {
+        let _ = write!(remarks, " (+ {} without a price)", summary.unpriced_steps);
+    }
+    if summary.failed_steps > 0 {
+        let _ = write!(remarks, ", {} failed", summary.failed_steps);
+    }
+    remarks
 }
 
 /// Logs each recorded step (when `verbose`) and every failure to stderr, prefixed with `tool`.
@@ -709,6 +723,7 @@ fn write_demo_archive(path: &PathBuf) -> Result<(), TraceFormatError> {
             replayed_from_cassette: false,
             request_json: json!({"messages": [{"role": "user", "content": "Investigate checkout p99 spike"}]}),
             response_json: json!({"tool_call": "query_recent_deploys"}),
+            span: SpanLink::default(),
         },
         StepInput {
             step_index: 1,
@@ -724,6 +739,7 @@ fn write_demo_archive(path: &PathBuf) -> Result<(), TraceFormatError> {
             replayed_from_cassette: false,
             request_json: json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"service": "checkout"}}),
             response_json: json!({"jsonrpc": "2.0", "id": 1, "result": {"sha": "8f29c1a", "changed": ["retry_policy.rs"]}}),
+            span: SpanLink::default(),
         },
         StepInput {
             step_index: 2,
@@ -739,6 +755,7 @@ fn write_demo_archive(path: &PathBuf) -> Result<(), TraceFormatError> {
             replayed_from_cassette: false,
             request_json: json!({"messages": [{"role": "tool", "content": "sha 8f29c1a"}]}),
             response_json: json!({"decision": "propose_rollback", "confidence": 0.94}),
+            span: SpanLink::default(),
         },
     ];
 

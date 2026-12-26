@@ -2,7 +2,7 @@
 //! own prose and source code (`corpus/`, taken from the initial commit) so payloads carry the entropy of
 //! real documents rather than repeated filler, and every run of a gate sees byte-identical input.
 
-use lumen_trace_format::{StepInput, StepKind};
+use lumen_trace_format::{SpanLink, StepInput, StepKind};
 use serde_json::{Value, json};
 
 const PROSE: &str = include_str!("../corpus/prose.txt");
@@ -176,6 +176,7 @@ pub fn coding_agent_session_seeded(turns: u32, seed: u64) -> Vec<StepInput> {
                 "stop_reason": "tool_use",
                 "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
             }),
+            span: SpanLink::default(),
         });
         clock += 4_000;
 
@@ -200,6 +201,7 @@ pub fn coding_agent_session_seeded(turns: u32, seed: u64) -> Vec<StepInput> {
                 "jsonrpc": "2.0", "id": turn + 1,
                 "result": {"content": [{"type": "text", "text": code}], "isError": false},
             }),
+            span: SpanLink::default(),
         });
         clock += 500;
 

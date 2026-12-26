@@ -124,7 +124,18 @@ export class ForkSession {
     this.clockMs = options.nowMs ?? Date.now();
   }
 
+  /** Copies the agents' turns the recording holds before its next call: they enclose calls, and are none. */
+  private skipTurns(): void {
+    for (;;) {
+      const recorded = this.parentRun.steps[this.cursor];
+      if (this.cursor >= this.forkStepIndex || recorded?.kind !== 'subagent_spawn') return;
+      this.recordedSteps.set(this.cursor, { ...recorded, replayedFromCassette: true });
+      this.cursor += 1;
+    }
+  }
+
   async executeStep(req: StepExecutionRequest): Promise<TraceStep> {
+    this.skipTurns();
     const index = this.released[0] ?? this.cursor;
     const clientKey = () => computeClientCassetteKey(req.kind, req.modelOrServer, req.request);
 

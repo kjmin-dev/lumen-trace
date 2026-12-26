@@ -48,7 +48,7 @@ export function walFreeCopy(file: Uint8Array): Uint8Array {
 }
 
 /** Newest `.trace` schema version this reader understands. */
-export const TRACE_SCHEMA_VERSION = 3;
+export const TRACE_SCHEMA_VERSION = 4;
 
 export class TraceArchiveError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -93,6 +93,16 @@ function concat(parts: readonly Uint8Array[]): Uint8Array {
     offset += part.length;
   }
   return out;
+}
+
+/** The index of the step whose span the step in `row` was made under. */
+function parentOf(
+  row: readonly SqlValue[],
+  bySpan: ReadonlyMap<SqlValue | undefined, SqlValue | undefined>,
+): SqlValue {
+  const parent = row[16];
+  const index = typeof parent === 'string' ? bySpan.get(parent) : undefined;
+  return index === undefined || index === row[0] ? null : index;
 }
 
 /**
@@ -213,6 +223,8 @@ export async function readTraceArchive(
     return pending;
   }
 
+  // Version 4 added how steps ended and the spans that link them.
+  const linked = version >= 4 ? 'outcome, span_id, parent_span_id' : 'NULL, NULL, NULL';
   const runRows = source.rows(
     'SELECT run_id, agent_name, created_at_ms, parent_run_id, fork_step_index FROM runs ORDER BY created_at_ms ASC, run_id ASC',
   );
@@ -222,10 +234,11 @@ export async function readTraceArchive(
       const stepRows = source.rows(
         `SELECT step_index, kind, name, model_or_server, cassette_key, started_at_ms, duration_ms,
                 ttft_ms, input_tokens, output_tokens, cost_microdollars, replayed_from_cassette,
-                request_hash, response_hash
+                request_hash, response_hash, ${linked}
          FROM steps WHERE run_id = ? ORDER BY step_index ASC`,
         [runId],
       );
+      const bySpan = new Map(stepRows.map((row) => [row[15], row[0]]));
       const steps = await Promise.all(
         stepRows.map(async (row) => {
           const where = `step ${String(row[0])} of run \`${runId}\``;
@@ -246,6 +259,8 @@ export async function readTraceArchive(
             outputTokens: integer(row[9], `${where} output_tokens`),
             costMicrodollars: integer(row[10], `${where} cost_microdollars`),
             replayedFromCassette: integer(row[11], `${where} replayed_from_cassette`) !== 0,
+            outcome: row[14] ?? null,
+            parentStepIndex: parentOf(row, bySpan),
             request,
             response,
           };

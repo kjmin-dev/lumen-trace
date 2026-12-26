@@ -137,6 +137,37 @@ describe('ForkSession & deterministic cassette replay', () => {
     expect(lanes.map((l) => l.trackId)).toEqual(['track-llm', 'track-mcp', 'track-llm']);
   });
 
+  it("copies agents' turns, which enclose calls and are none", async () => {
+    const recorded = makeFixtureRun();
+    const turn = {
+      ...recorded.steps[0],
+      kind: 'subagent_spawn',
+      name: 'triage',
+      modelOrServer: 'agent://triage',
+    } as TraceRun['steps'][number];
+    const steps = [turn, ...recorded.steps].map((step, stepIndex) =>
+      Object.assign({}, step, { stepIndex, parentStepIndex: stepIndex === 0 ? null : 0 }),
+    );
+    const fork = new ForkSession({
+      parentRun: { ...recorded, steps },
+      newRunId: 'run-agents',
+      forkStepIndex: 3,
+      liveExecutor: async () => {
+        throw new Error('unreachable');
+      },
+    });
+    for (const { kind, name, modelOrServer, request } of recorded.steps.slice(0, 2)) {
+      // oxlint-disable-next-line no-await-in-loop -- a fork executes its steps strictly in order
+      const step = await fork.executeStep({ kind, name, modelOrServer, request });
+      expect(step.replayedFromCassette).toBe(true);
+    }
+    expect(fork.toRun().steps.map((step) => [step.stepIndex, step.name])).toEqual([
+      [0, 'triage'],
+      [1, 'plan'],
+      [2, 'tools/call:read_metrics'],
+    ]);
+  });
+
   it('throws ReplayDivergenceError when a pre-fork step alters request semantics', async () => {
     const parentRun = makeFixtureRun();
     const fork = new ForkSession({

@@ -165,6 +165,24 @@ describe('readTraceArchive', () => {
     expect(await rejection(db)).toMatch(/references missing blob/);
   });
 
+  it('reads outcomes and parents, and archives that predate them', async () => {
+    const db = open();
+    db.run("UPDATE steps SET span_id = 'a' || step_index, parent_span_id = 'a0'");
+    db.run("UPDATE steps SET outcome = 'error' WHERE step_index = 1");
+    const [root] = (await readTraceArchive(rows(db), webCodecs)).runs;
+    expect(root?.steps.slice(0, 3).map((s) => [s.outcome, s.parentStepIndex])).toEqual([
+      ['ok', null],
+      ['error', 0],
+      ['ok', 0],
+    ]);
+    for (const column of ['outcome', 'span_id', 'parent_span_id']) {
+      db.run(`ALTER TABLE steps DROP COLUMN ${column}`);
+    }
+    db.run("UPDATE meta SET value = '3' WHERE key = 'schema_version'");
+    const [old] = (await readTraceArchive(rows(db), webCodecs)).runs;
+    expect(old?.steps[0]).toMatchObject({ outcome: null, parentStepIndex: null });
+  });
+
   it('refuses archives from a newer schema and files that are not archives', async () => {
     const db = open();
     db.run("UPDATE meta SET value = '99' WHERE key = 'schema_version'");

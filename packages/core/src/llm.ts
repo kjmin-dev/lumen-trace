@@ -148,6 +148,46 @@ function geminiToolCalls(parts: readonly JsonValue[]): ToolCall[] {
   });
 }
 
+/** The answer text one event of a recorded stream carries, as the recorder assembles `text`. */
+export function eventText(data: JsonValue): string {
+  const parts = geminiParts(data);
+  if (parts.length > 0) return texts(parts.filter((part) => field(part, 'thought') !== true));
+  const choice = list(field(data, 'choices'))[0];
+  if (choice !== undefined) {
+    return str(field(field(choice, 'delta'), 'content')) || str(field(choice, 'text'));
+  }
+  return field(data, 'type') === 'response.output_text.delta'
+    ? str(field(data, 'delta'))
+    : str(field(field(data, 'delta'), 'text'));
+}
+
+const filled = (value: JsonValue | undefined): boolean =>
+  Array.isArray(value)
+    ? value.length > 0
+    : typeof value === 'string'
+      ? value !== ''
+      : isObject(value);
+
+/** Whether an event carries generated output other than answer text: a tool call, reasoning, audio. */
+export function generatesOutput(data: JsonValue): boolean {
+  const parts = geminiParts(data);
+  if (parts.length > 0) return true;
+  const delta = field(data, 'delta');
+  const choice = field(list(field(data, 'choices'))[0], 'delta');
+  if (choice !== undefined) {
+    return ['tool_calls', 'reasoning', 'reasoning_content', 'refusal', 'audio'].some((key) =>
+      filled(field(choice, key)),
+    );
+  }
+  const type = str(field(data, 'type'));
+  if (type === 'content_block_start') {
+    return str(field(field(data, 'content_block'), 'type')).endsWith('tool_use');
+  }
+  return type === 'content_block_delta'
+    ? filled(field(delta, 'thinking')) || filled(field(delta, 'partial_json'))
+    : type.startsWith('response.') && type.endsWith('.delta') && filled(delta);
+}
+
 const texts = (blocks: readonly JsonValue[]): string =>
   blocks.map((block) => str(field(block, 'text'))).join('');
 

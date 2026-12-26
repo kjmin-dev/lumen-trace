@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lumen_trace_format::{RunMetadata, StepInput, StepKind, TraceArchive};
+use lumen_trace_format::{RunMetadata, SpanLink, StepInput, StepKind, TraceArchive};
 use lumen_trace_recorder::daemon::{self, DaemonConfig, LiveRoute};
 use lumen_trace_recorder::proxy::Route;
 use serde_json::{Value, json};
@@ -100,6 +100,7 @@ fn step(index: u32, kind: StepKind, name: &str, target: &str, request: Value) ->
         replayed_from_cassette: false,
         request_json: request,
         response_json: json!({"status": 200, "body": {"index": index}}),
+        span: SpanLink::default(),
     }
 }
 
