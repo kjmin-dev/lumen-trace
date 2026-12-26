@@ -462,3 +462,98 @@ fn replay_needs_a_run_with_calls_to_answer() {
         assert!(stderr.contains(reason), "{stderr}");
     }
 }
+
+#[test]
+fn runs_can_be_shown_compared_and_pruned() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = demo_archive(dir.path());
+    let text = |args: &[&str]| {
+        let out = lumen_trace(args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).expect("text")
+    };
+    let list = text(&["show", &path, "--run-id", "run_01jdx9root"]);
+    assert!(
+        list.contains("   1  tools/call:query_recent_deploys (mcp://deploy-ledger) 42 ms\n"),
+        "{list}"
+    );
+    let step: Value = serde_json::from_str(&text(&[
+        "show",
+        &path,
+        "--run-id",
+        "run_01jdx9root",
+        "--step",
+        "1",
+    ]))
+    .expect("JSON");
+    assert_eq!(step["response"]["result"]["sha"], "8f29c1a");
+
+    let fork = |new: &str, from: &str| {
+        text(&[
+            "fork",
+            &path,
+            "--parent-run",
+            "run_01jdx9root",
+            "--new-run",
+            new,
+            "--from-step",
+            from,
+        ]);
+    };
+    fork("whole", "3");
+    let diff = text(&["diff", &path, "run_01jdx9root", "whole", "--exit-code"]);
+    assert_eq!(diff, "3 steps alike, 0 not\n");
+    let shorter = lumen_trace(&[
+        "diff",
+        &path,
+        "run_01jdx9root",
+        "run_01jdx9fork",
+        "--exit-code",
+    ]);
+    assert_eq!(shorter.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&shorter.stdout),
+        "- 2 synthesize_remediation (claude-sonnet-4-6)\n2 steps alike, 1 not\n"
+    );
+
+    let plan = text(&["prune", &path, "--run-id", "whole"]);
+    assert_eq!(plan, "Would delete whole (give --yes to do it)\n");
+    assert!(text(&["inspect", &path]).contains("whole"));
+    text(&["prune", &path, "--run-id", "whole", "--yes"]);
+    assert!(!text(&["inspect", &path]).contains("whole"));
+    let refused = lumen_trace(&["prune", &path, "--run-id", "run_01jdx9root", "--yes"]);
+    assert_eq!(refused.status.code(), Some(1));
+    text(&[
+        "prune",
+        &path,
+        "--older-than-days",
+        "30",
+        "--with-forks",
+        "--yes",
+    ]);
+    assert_eq!(text(&["inspect", &path]), "");
+    text(&["verify", &path]);
+}
+
+#[test]
+fn redact_writes_a_copy_and_leaves_the_original() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = demo_archive(dir.path());
+    let before = std::fs::read(&path).expect("archive");
+    let copy = dir.path().join("copy.trace").display().to_string();
+    let out = lumen_trace(&["redact", &path, &copy, "--redact", "checkout (p99) spike"]);
+    assert!(out.status.success(), "{out:?}");
+    let exported = String::from_utf8(lumen_trace(&["export", &copy]).stdout).expect("text");
+    assert!(
+        exported.contains("checkout [redacted:custom] spike"),
+        "{exported}"
+    );
+    assert!(lumen_trace(&["verify", &copy]).status.success());
+    assert_eq!(std::fs::read(&path).expect("archive"), before);
+    let again = lumen_trace(&["redact", &path, &copy]);
+    assert_eq!(
+        again.status.code(),
+        Some(1),
+        "an existing file is not written over"
+    );
+}

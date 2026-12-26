@@ -27,7 +27,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use lumen_trace_format::{
-    RunOutline, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
+    Redactor, RunOutline, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -179,6 +179,8 @@ pub struct DaemonConfig {
     pub prices: Arc<PriceTable>,
     /// The bearer token every `/api/` request must carry; see [`new_token`].
     pub token: String,
+    /// What is left out of the forks written to the archive.
+    pub redactor: Redactor,
     pub max_request_bytes: usize,
     /// Largest non-streamed response body kept in the archive.
     pub max_recorded_response_bytes: usize,
@@ -193,6 +195,7 @@ impl DaemonConfig {
             routes,
             prices: Arc::new(PriceTable::builtin()),
             token,
+            redactor: Redactor::known(),
             max_request_bytes: 64 << 20,
             max_recorded_response_bytes: 64 << 20,
             drain_timeout: Duration::from_secs(30),
@@ -514,6 +517,7 @@ impl DaemonState {
 
         let mut live_step = self.call(live, path, request).await?;
         live_step.step_index = fork_step_index;
+        self.config.redactor.redact_step(&mut live_step);
         let run_id = format!(
             "fork-{}-{}",
             live_step.started_at_ms,

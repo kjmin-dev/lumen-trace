@@ -1,14 +1,14 @@
 //! The archive writer every live recorder feeds.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumen_trace_format::{
-    RunMetadata, StepId, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
+    Redactor, RunMetadata, StepId, StepInput, StepKind, StoredStep, TraceArchive, TraceFormatError,
 };
 
 /// Milliseconds since the Unix epoch, the clock every `.trace` timestamp uses.
@@ -190,14 +190,32 @@ struct Writer {
     written_unless_recorded: HashSet<StepId>,
     /// Spans that are not steps, and the spans they were made under.
     enclosing: HashMap<String, String>,
+    redactor: Redactor,
+    /// Kinds of secrets the user has been told of.
+    redacted: BTreeSet<String>,
 }
 
 /// Spans remembered for finding the steps' parents. Past this many, steps keep the parents they came with.
 const ENCLOSING_LIMIT: usize = 500_000;
 
 impl Writer {
+    /// Takes the secrets out of a step, and tells the user of each kind once.
+    fn redact(&mut self, step: &mut StepInput) {
+        for kind in self.redactor.redact_step(step) {
+            if self.redacted.insert(kind.clone()) {
+                self.observe(RecordOutcome::Notice(&format!(
+                    "left a secret ({kind}) out of {}: it reads [redacted:{kind}] in the archive",
+                    step.name
+                )));
+            }
+        }
+    }
+
     /// Writes `job`'s step, or returns the job if the archive cannot take it for now and `may_retry`.
     fn write(&mut self, mut job: Box<Job>, may_retry: bool) -> Option<Box<Job>> {
+        if job.failures == 0 {
+            self.redact(&mut job.step);
+        }
         let outcome = match &job.same_call {
             None => self
                 .archive
@@ -378,6 +396,16 @@ impl Recorder {
         run: &RunMetadata,
         observer: Option<RecordObserver>,
     ) -> Result<Self, TraceFormatError> {
+        Self::open_redacting(archive, run, observer, Redactor::known())
+    }
+
+    /// [`Self::open`] with a choice of what is taken out of steps before they are stored.
+    pub fn open_redacting(
+        archive: &Path,
+        run: &RunMetadata,
+        observer: Option<RecordObserver>,
+        redactor: Redactor,
+    ) -> Result<Self, TraceFormatError> {
         let mut store = TraceArchive::open(archive)?;
         store.ensure_run(run)?;
         let (sender, receiver) = mpsc::channel::<Message>();
@@ -391,6 +419,8 @@ impl Recorder {
             dirty: false,
             written_unless_recorded: HashSet::new(),
             enclosing: HashMap::new(),
+            redactor,
+            redacted: BTreeSet::new(),
         };
         let worker = std::thread::Builder::new()
             .name("lumen-trace-writer".to_owned())
@@ -613,6 +643,8 @@ mod tests {
             dirty: false,
             written_unless_recorded: HashSet::new(),
             enclosing: HashMap::new(),
+            redactor: Redactor::known(),
+            redacted: BTreeSet::new(),
         };
         writer
             .archive

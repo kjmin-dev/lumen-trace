@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use lumen_trace_format::{
-    RunMetadata, RunSummary, SpanLink, StepInput, StepKind, StoredStep, TraceArchive,
-    TraceFormatError,
+    Redactor, RunMetadata, RunOutline, RunSummary, SpanLink, StepInput, StepKind, StoredStep,
+    TraceArchive, TraceFormatError,
 };
 use lumen_trace_recorder::daemon::{self, DaemonConfig, LiveRoute};
 use lumen_trace_recorder::pricing::PriceTable;
@@ -18,6 +18,8 @@ use lumen_trace_recorder::proxy::{self, ProxyConfig, Route, RouteKind};
 use lumen_trace_recorder::replay::{self, Cassette, ReplayObserver};
 use lumen_trace_recorder::{RecordObserver, RecordOutcome, Recorder, mcp, now_ms};
 use serde_json::json;
+
+mod reading;
 
 /// How long a recorder waits on exit for steps still being written.
 const WRITER_DRAIN: Duration = Duration::from_secs(10);
@@ -153,6 +155,63 @@ enum Command {
         /// Address to listen on. Port 0 picks a free port; the address is printed on start.
         #[arg(long, default_value = "127.0.0.1:8787")]
         listen: SocketAddr,
+        /// Give the options the run was recorded with, so that the same is left out of calls.
+        #[command(flatten)]
+        redaction: Redaction,
+    },
+    /// Print a run's steps, or one step with its whole request and response.
+    Show {
+        /// Path to the `.trace` archive.
+        archive: PathBuf,
+        /// The run to show. May be left out if the archive holds one run.
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Print this step whole, as JSON.
+        #[arg(long)]
+        step: Option<u32>,
+    },
+    /// Compare two runs: which calls were added, removed or changed, and what they answered and cost.
+    Diff {
+        /// Path to the `.trace` archive.
+        archive: PathBuf,
+        /// The run to compare with.
+        before: String,
+        /// The run to compare.
+        after: String,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+        /// Exit with 1 if the runs differ.
+        #[arg(long)]
+        exit_code: bool,
+    },
+    /// Delete runs, and the payloads only they used. Nothing is deleted without `--yes`: it prints what
+    /// would be.
+    Prune {
+        /// Path to the `.trace` archive. No other process may have it open.
+        archive: PathBuf,
+        /// Delete this run. Repeatable.
+        #[arg(long = "run-id", value_name = "RUN_ID")]
+        run_ids: Vec<String>,
+        /// Delete runs created more than this many days ago.
+        #[arg(long, value_name = "DAYS")]
+        older_than_days: Option<u32>,
+        /// Delete the forks of deleted runs too. Without it a run that has forks is refused.
+        #[arg(long)]
+        with_forks: bool,
+        /// Delete them.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Copy an archive without the credentials in its payloads, to share it or to clean one recorded before
+    /// they were left out.
+    Redact {
+        /// Path to the `.trace` archive; it stays as it is.
+        archive: PathBuf,
+        /// The copy to write. It must not exist.
+        output: PathBuf,
+        #[command(flatten)]
+        redaction: Redaction,
     },
     /// Add the runs of an exported bundle to an archive: runs another archive exported, or forks that
     /// `ForkSession` made in TypeScript or Python.
@@ -209,6 +268,40 @@ fn parse_key_variable(spec: &str) -> Result<(String, String), String> {
     }
 }
 
+/// What is left out of payloads before they are stored.
+#[derive(Debug, clap::Args)]
+struct Redaction {
+    /// Store credentials as they are. By default the keys and tokens of well-known services are replaced by
+    /// `[redacted:KIND]` wherever they stand in a request or response.
+    #[arg(long)]
+    no_redact: bool,
+    /// Also replace what this regular expression matches, or its first group if it has one. Repeatable.
+    #[arg(long = "redact", value_name = "REGEX")]
+    patterns: Vec<String>,
+    /// Also replace the text of JSON fields of this name, in any case. Repeatable.
+    #[arg(long = "redact-field", value_name = "NAME")]
+    fields: Vec<String>,
+}
+
+impl Redaction {
+    fn redactor(&self) -> Result<Redactor, String> {
+        let mut redactor = if self.no_redact {
+            Redactor::none()
+        } else {
+            Redactor::known()
+        };
+        for pattern in &self.patterns {
+            redactor
+                .add_pattern(pattern)
+                .map_err(|err| format!("--redact: {err}"))?;
+        }
+        for field in &self.fields {
+            redactor.add_field(field);
+        }
+        Ok(redactor)
+    }
+}
+
 /// Where a live recorder writes: an archive and the run it appends to.
 #[derive(Debug, Args)]
 struct RecordTarget {
@@ -222,6 +315,8 @@ struct RecordTarget {
     /// Agent name stored when the run is created.
     #[arg(long, env = "LUMEN_TRACE_AGENT", default_value = "agent")]
     agent: String,
+    #[command(flatten)]
+    redaction: Redaction,
 }
 
 impl RecordTarget {
@@ -269,7 +364,15 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             archive,
             run_id,
             listen,
-        } => run_replay(&archive, run_id, listen),
+            redaction,
+        } => run_replay(&archive, run_id, listen, redaction.redactor()?),
+        Command::Diff {
+            archive,
+            before,
+            after,
+            json,
+            exit_code,
+        } => run_diff(&archive, &before, &after, json, exit_code),
         Command::Mcp {
             target,
             name,
@@ -295,12 +398,64 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
     }
 }
 
-fn run_archive_command(command: Command) -> Result<(), TraceFormatError> {
+fn run_archive_command(command: Command) -> Result<(), Box<dyn Error>> {
     match command {
         Command::Proxy { .. }
         | Command::Mcp { .. }
         | Command::Serve { .. }
-        | Command::Replay { .. } => unreachable!("handled by run"),
+        | Command::Replay { .. }
+        | Command::Diff { .. } => unreachable!("handled by run"),
+        Command::Show {
+            archive,
+            run_id,
+            step,
+        } => {
+            let store = TraceArchive::open_read_only(&archive)?;
+            let run_id = chosen_run(&store, run_id)?;
+            let run = outline(&store, &run_id)?;
+            match step {
+                None => print!("{}", reading::list(&store, &run)?),
+                Some(index) => {
+                    let step = reading::step(&store, &run, index)?
+                        .ok_or_else(|| format!("run `{run_id}` has {} steps", run.steps.len()))?;
+                    println!("{}", serde_json::to_string_pretty(&step)?);
+                }
+            }
+            Ok(())
+        }
+        Command::Prune {
+            archive,
+            run_ids,
+            older_than_days,
+            with_forks,
+            yes,
+        } => prune(&archive, run_ids, older_than_days, with_forks, yes),
+        Command::Redact {
+            archive,
+            output,
+            redaction,
+        } => {
+            if output.exists() {
+                return Err(format!("{} exists already", output.display()).into());
+            }
+            let redactor = redaction.redactor()?;
+            let store = TraceArchive::open_read_only(&archive)?;
+            let found = store.copy_redacting(&mut TraceArchive::open(&output)?, &redactor)?;
+            for (kind, steps) in &found {
+                println!("{kind}: in {steps} steps");
+            }
+            println!(
+                "Wrote {}{}. {} still holds everything it did.",
+                output.display(),
+                if found.is_empty() {
+                    "; no secret was found"
+                } else {
+                    ""
+                },
+                archive.display()
+            );
+            Ok(())
+        }
         Command::Import { archive, bundle } => {
             let bundle = std::fs::read(&bundle)?;
             let runs = TraceArchive::open(&archive)?.import_bundle(&bundle)?;
@@ -546,7 +701,12 @@ fn run_proxy(
     let listener = std::net::TcpListener::bind(listen)
         .map_err(|err| format!("could not listen on {listen}: {err}"))?;
     listener.set_nonblocking(true)?;
-    let recorder = Recorder::open(&target.archive, &run, Some(step_logger("proxy", true)))?;
+    let recorder = Recorder::open_redacting(
+        &target.archive,
+        &run,
+        Some(step_logger("proxy", true)),
+        target.redaction.redactor()?,
+    )?;
     let mut routes = proxy::default_routes();
     for route in extra_routes {
         proxy::upsert_route(&mut routes, route);
@@ -614,8 +774,107 @@ fn run_proxy(
     Ok(ExitCode::SUCCESS)
 }
 
+fn outline(store: &TraceArchive, run_id: &str) -> Result<RunOutline, Box<dyn Error>> {
+    Ok(store
+        .outline_run(run_id)?
+        .ok_or_else(|| TraceFormatError::MissingRun(run_id.to_owned()))?)
+}
+
+fn run_diff(
+    archive: &Path,
+    before: &str,
+    after: &str,
+    json: bool,
+    exit_code: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let store = TraceArchive::open_read_only(archive)?;
+    let comparison = reading::compare(&store, &outline(&store, before)?, &outline(&store, after)?)?;
+    if json {
+        let whole = json!({
+            "before": before, "after": after, "same": comparison.same, "changes": comparison.changes
+        });
+        println!("{}", serde_json::to_string_pretty(&whole)?);
+    } else {
+        for line in &comparison.lines {
+            println!("{line}");
+        }
+        println!(
+            "{} steps alike, {} not",
+            comparison.same,
+            comparison.changes.len()
+        );
+    }
+    Ok(if exit_code && !comparison.changes.is_empty() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn prune(
+    archive: &Path,
+    run_ids: Vec<String>,
+    older_than_days: Option<u32>,
+    with_forks: bool,
+    yes: bool,
+) -> Result<(), Box<dyn Error>> {
+    let store = TraceArchive::open_read_only(archive)?;
+    let runs = store.summarize_runs()?;
+    drop(store);
+    let mut chosen: Vec<String> = Vec::new();
+    for run_id in run_ids {
+        if !runs.iter().any(|run| run.metadata.run_id == run_id) {
+            return Err(TraceFormatError::MissingRun(run_id).into());
+        }
+        chosen.push(run_id);
+    }
+    if let Some(days) = older_than_days {
+        let limit = now_ms() - i64::from(days) * 86_400_000;
+        chosen.extend(
+            runs.iter()
+                .filter(|run| run.metadata.created_at_ms < limit)
+                .map(|run| run.metadata.run_id.clone()),
+        );
+    }
+    // Forks of forks as well.
+    let mut at = 0;
+    while with_forks && at < chosen.len() {
+        let forks = runs
+            .iter()
+            .filter(|run| run.metadata.parent_run_id.as_ref() == Some(&chosen[at]))
+            .map(|run| run.metadata.run_id.clone());
+        let forks: Vec<String> = forks.filter(|fork| !chosen.contains(fork)).collect();
+        chosen.extend(forks);
+        at += 1;
+    }
+    chosen.sort();
+    chosen.dedup();
+    if chosen.is_empty() {
+        println!("No run to delete: choose some with --run-id or --older-than-days");
+        return Ok(());
+    }
+    if !yes {
+        println!("Would delete {} (give --yes to do it)", chosen.join(", "));
+        return Ok(());
+    }
+    let size = || std::fs::metadata(archive).map(|file| file.len());
+    let before = size()?;
+    let mut store = TraceArchive::open_existing(archive)?;
+    store.set_busy_timeout(Duration::from_secs(2))?;
+    let pruned = store.delete_runs(&chosen)?;
+    println!(
+        "Deleted {} runs with {} steps from {} ({} -> {} bytes)",
+        pruned.runs,
+        pruned.steps,
+        archive.display(),
+        before,
+        size()?
+    );
+    Ok(())
+}
+
 /// The run `wanted`, or the only one there is.
-fn run_to_replay(store: &TraceArchive, wanted: Option<String>) -> Result<String, Box<dyn Error>> {
+fn chosen_run(store: &TraceArchive, wanted: Option<String>) -> Result<String, Box<dyn Error>> {
     let runs: Vec<String> = store
         .summarize_runs()?
         .into_iter()
@@ -636,10 +895,11 @@ fn run_replay(
     archive: &Path,
     run_id: Option<String>,
     listen: SocketAddr,
+    redactor: Redactor,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let store = TraceArchive::open_read_only(archive)?;
-    let run_id = run_to_replay(&store, run_id)?;
-    let cassette = Cassette::new(store, &run_id)?;
+    let run_id = chosen_run(&store, run_id)?;
+    let cassette = Cassette::new(store, &run_id, redactor)?;
     if cassette.unplayed() == 0 {
         return Err(format!("run `{run_id}` holds no call that `proxy` recorded").into());
     }
@@ -720,7 +980,12 @@ fn run_mcp(
     command: &[OsString],
 ) -> Result<ExitCode, Box<dyn Error>> {
     let run = target.run();
-    let recorder = Recorder::open(&target.archive, &run, Some(step_logger("mcp", verbose)))?;
+    let recorder = Recorder::open_redacting(
+        &target.archive,
+        &run,
+        Some(step_logger("mcp", verbose)),
+        target.redaction.redactor()?,
+    )?;
     // stdout belongs to the protocol: everything the relay says goes to stderr.
     eprintln!(
         "lumen-trace mcp: recording run `{}` into {}",
